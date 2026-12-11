@@ -4885,6 +4885,7 @@ dependencies = [
  "embed-resource",
  "gpui",
  "nexus-journal",
+ "nexus-model",
  "nx-compat",
  "nx-explorer-ui",
  "nx-power",

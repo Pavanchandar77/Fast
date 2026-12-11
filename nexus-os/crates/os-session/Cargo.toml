@@ -33,6 +33,7 @@ path = "src/lib.rs"
 gpui = { workspace = true }
 anyhow.workspace = true
 tracing.workspace = true
+nexus-model = { path = "../nexus-model" }
 nx-shell = { path = "../nx-shell" }
 nx-explorer-ui = { path = "../nx-explorer-ui" }
 nx-privacy-dash = { path = "../nx-privacy-dash" }

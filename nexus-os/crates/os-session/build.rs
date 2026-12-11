@@ -78,6 +78,30 @@ END
     if std::fs::write(&rc, body).is_err() {
         return;
     }
+    if gnu {
+        // embed-resource uses RC.EXE on a Windows host even for a GNU target
+        // and leaves a raw .res file that ld cannot link. Compile the same
+        // resource with windres into a COFF object for GNU targets.
+        let obj = out.join("nexus_res.o");
+        let status = std::process::Command::new("windres")
+            .arg("--input")
+            .arg(&rc)
+            .arg("--output")
+            .arg(&obj)
+            .arg("--output-format=coff")
+            .arg("--include-dir")
+            .arg(&out)
+            .status();
+        match status {
+            Ok(s) if s.success() => {
+                println!("cargo:rustc-link-arg-bins={}", obj.display());
+            }
+            _ => {
+                println!("cargo:warning=windres not found or failed; nexus-os.exe will have no icon/manifest");
+            }
+        }
+        return;
+    }
     embed_resource::compile(&rc, embed_resource::NONE)
         .manifest_optional()
         .unwrap();

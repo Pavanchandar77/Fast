@@ -9,6 +9,15 @@ log_level = "info"
 fail_safe_hotkey = "Ctrl+Alt+Shift+Esc"
 
 # ------------------------------------------------------------------------------
+# SHELL OWNERSHIP
+# "nexus": Nexus draws dock, Spotlight, Mission Control and window management.
+# "fluidwin": FluidWin draws its native shell; Nexus runs only the Dynamic
+# Island and Rust core. Start `nexus-os --shell=fluidwin` to override this.
+# ------------------------------------------------------------------------------
+[shell]
+mode = "nexus"
+
+# ------------------------------------------------------------------------------
 # COMPOSITOR & WINDOW MANAGEMENT (macOS Refinement + Hyprland Tiling)
 # ------------------------------------------------------------------------------
 [compositor]

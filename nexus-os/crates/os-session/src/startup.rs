@@ -8,6 +8,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use gpui::AppContext;
+use nexus_model::config::ShellMode;
 use nx_explorer_ui::{ExplorerView, ExplorerWindow};
 use nx_power::{AltTabSwitcher, AlwaysOnTopStore, ClipboardStore, NotesStore, VolumeStore};
 use nx_privacy::shield::PrivacyShield;
@@ -331,7 +332,23 @@ impl GpuiSessionWindows {
 
 /// Open all user-facing GPUI windows adhering to macOS design tokens, Mica/Acrylic backdrops,
 /// and SF typography.
+///
+/// Hosts that predate shell modes keep the standalone Nexus behaviour.
 pub fn open_gpui_windows(cx: &mut gpui::App, handle: &mut SessionHandle) -> GpuiSessionWindows {
+    open_gpui_windows_for_mode(cx, handle, ShellMode::Nexus)
+}
+
+/// Open the windows owned by the selected shell mode.
+///
+/// `ShellMode::FluidWin` deliberately opens only the Dynamic Island: FluidWin
+/// already owns the dock, search, overview, Files and privacy surfaces. Opening
+/// the Nexus equivalents would create a second shell on the same desktop.
+pub fn open_gpui_windows_for_mode(
+    cx: &mut gpui::App,
+    handle: &mut SessionHandle,
+    mode: ShellMode,
+) -> GpuiSessionWindows {
+    let standalone = mode == ShellMode::Nexus;
     let theme = Theme::stealth();
     if !cx.has_global::<Theme>() {
         cx.set_global(theme);
@@ -419,162 +436,183 @@ pub fn open_gpui_windows(cx: &mut gpui::App, handle: &mut SessionHandle) -> Gpui
             .ok();
         crate::diag::window_opened("island", open_t);
 
-        let mut dock_model = shell.dock.clone();
-        let mut place = dock_model.placement;
-        place.bounds = Rect::new(sx, sy, sw, sh);
-        // Edge-only reveal (macOS). The view also holds the dock open from
-        // a physical-pixel edge test, so DPI rounding cannot strand it.
-        place.reveal_px = 2.0;
-        place.margin = 0.0;
-        dock_model.set_placement(place);
-        // Auto-hide: parked until the pointer touches the bottom edge, held
-        // open while the pointer is over the shelf (physical-pixel test in
-        // the view, so hover and clicks reach the icons), click-through
-        // whenever the pointer is not over the shelf.
-        dock_model.set_auto_hide(true);
-        dock_model.mag.rest = 44.0;
-        dock_model.mag.max_scale = 1.55;
-        dock_model.mag.padding = 8.0;
-        dock_model.mag.gap = 8.0;
-        let open_t = std::time::Instant::now();
-        windows.dock_window = cx
-            .open_window(
-                theme.shell_window_options(
-                    gpui::Bounds {
-                        origin: gpui::point(gpui::px(dock_x), gpui::px(dock_y)),
-                        size: gpui::size(gpui::px(dock_w), gpui::px(dock_h)),
+        if standalone {
+            let mut dock_model = shell.dock.clone();
+            let mut place = dock_model.placement;
+            place.bounds = Rect::new(sx, sy, sw, sh);
+            // Edge-only reveal (macOS). The view also holds the dock open from
+            // a physical-pixel edge test, so DPI rounding cannot strand it.
+            place.reveal_px = 2.0;
+            place.margin = 0.0;
+            dock_model.set_placement(place);
+            // Auto-hide: parked until the pointer touches the bottom edge, held
+            // open while the pointer is over the shelf (physical-pixel test in
+            // the view, so hover and clicks reach the icons), click-through
+            // whenever the pointer is not over the shelf.
+            dock_model.set_auto_hide(true);
+            dock_model.mag.rest = 44.0;
+            dock_model.mag.max_scale = 1.55;
+            dock_model.mag.padding = 8.0;
+            dock_model.mag.gap = 8.0;
+            let open_t = std::time::Instant::now();
+            windows.dock_window = cx
+                .open_window(
+                    theme.shell_window_options(
+                        gpui::Bounds {
+                            origin: gpui::point(gpui::px(dock_x), gpui::px(dock_y)),
+                            size: gpui::size(gpui::px(dock_w), gpui::px(dock_h)),
+                        },
+                        true,
+                        true,
+                        true,
+                    ),
+                    move |window, cx| {
+                        crate::chrome::install(
+                            window,
+                            Some(cx),
+                            "dock",
+                            crate::chrome::Kind::Shell,
+                        );
+                        #[cfg(windows)]
+                        nx_shell::capture::raise_topmost(window);
+                        cx.new(|_cx| DockView::new(dock_model))
                     },
-                    true,
-                    true,
-                    true,
-                ),
-                move |window, cx| {
-                    crate::chrome::install(window, Some(cx), "dock", crate::chrome::Kind::Shell);
-                    #[cfg(windows)]
-                    nx_shell::capture::raise_topmost(window);
-                    cx.new(|_cx| DockView::new(dock_model))
-                },
-            )
-            .inspect_err(|e| error!("window 'dock' failed to open: {e:#}"))
-            .ok();
-        crate::diag::window_opened("dock", open_t);
+                )
+                .inspect_err(|e| error!("window 'dock' failed to open: {e:#}"))
+                .ok();
+            crate::diag::window_opened("dock", open_t);
 
-        // Spotlight starts hidden; HotkeyAction::CommandBar toggles it.
-        let mut spotlight_model = Spotlight::with_settings();
-        nx_shell::clip_history::start_watcher();
-        spotlight_model.query = shell.spotlight.query.clone();
-        let mut spotlight_opts = theme.shell_window_options(
-            gpui::Bounds {
-                origin: gpui::point(gpui::px(spot_x), gpui::px(spot_y)),
-                size: gpui::size(gpui::px(spot_w), gpui::px(spot_h)),
-            },
-            true,
-            true,
-            false,
-        );
-        spotlight_opts.focus = false;
-        let open_t = std::time::Instant::now();
-        windows.spotlight_window = cx
-            .open_window(spotlight_opts, move |window, cx| {
-                crate::chrome::install(window, Some(cx), "spotlight", crate::chrome::Kind::Overlay);
-                // Linux ignores WindowOptions.show; park minimized until toggled.
-                hide_auxiliary_window(window);
-                cx.new(|_cx| SpotlightView::new(spotlight_model))
-            })
-            .inspect_err(|e| error!("window 'spotlight' failed to open: {e:#}"))
-            .ok();
-        crate::diag::window_opened("spotlight", open_t);
-        // Index apps and recent files off the UI thread; Spotlight opens at
-        // once with settings and fills in as soon as the scan lands.
-        if let Some(handle) = windows.spotlight_window {
-            cx.spawn(async move |cx| {
-                let t = std::time::Instant::now();
-                let (apps, docs) = cx
-                    .background_executor()
-                    .spawn(async {
-                        (
-                            nx_shell::catalog::installed_apps(),
-                            nx_shell::dock::recent_items(40),
-                        )
-                    })
-                    .await;
-                info!(
-                    "spotlight: indexed {} apps, {} recent items in {} ms",
-                    apps.len(),
-                    docs.len(),
-                    t.elapsed().as_millis()
-                );
-                let _ = handle.update(cx, |view, _window, cx| {
-                    nx_shell::catalog::fill(&mut view.model, &apps, &docs);
-                    cx.notify();
-                });
-            })
-            .detach();
+            // Spotlight starts hidden; HotkeyAction::CommandBar toggles it.
+            let mut spotlight_model = Spotlight::with_settings();
+            nx_shell::clip_history::start_watcher();
+            spotlight_model.query = shell.spotlight.query.clone();
+            let mut spotlight_opts = theme.shell_window_options(
+                gpui::Bounds {
+                    origin: gpui::point(gpui::px(spot_x), gpui::px(spot_y)),
+                    size: gpui::size(gpui::px(spot_w), gpui::px(spot_h)),
+                },
+                true,
+                true,
+                false,
+            );
+            spotlight_opts.focus = false;
+            let open_t = std::time::Instant::now();
+            windows.spotlight_window = cx
+                .open_window(spotlight_opts, move |window, cx| {
+                    crate::chrome::install(
+                        window,
+                        Some(cx),
+                        "spotlight",
+                        crate::chrome::Kind::Overlay,
+                    );
+                    // Linux ignores WindowOptions.show; park minimized until toggled.
+                    hide_auxiliary_window(window);
+                    cx.new(|_cx| SpotlightView::new(spotlight_model))
+                })
+                .inspect_err(|e| error!("window 'spotlight' failed to open: {e:#}"))
+                .ok();
+            crate::diag::window_opened("spotlight", open_t);
+            // Index apps and recent files off the UI thread; Spotlight opens at
+            // once with settings and fills in as soon as the scan lands.
+            if let Some(handle) = windows.spotlight_window {
+                cx.spawn(async move |cx| {
+                    let t = std::time::Instant::now();
+                    let (apps, docs) = cx
+                        .background_executor()
+                        .spawn(async {
+                            (
+                                nx_shell::catalog::installed_apps(),
+                                nx_shell::dock::recent_items(40),
+                            )
+                        })
+                        .await;
+                    info!(
+                        "spotlight: indexed {} apps, {} recent items in {} ms",
+                        apps.len(),
+                        docs.len(),
+                        t.elapsed().as_millis()
+                    );
+                    let _ = handle.update(cx, |view, _window, cx| {
+                        nx_shell::catalog::fill(&mut view.model, &apps, &docs);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+
+            let expose_model = shell.expose.clone();
+            let mut expose_opts = theme.shell_window_options(
+                gpui::Bounds {
+                    origin: gpui::point(gpui::px(sx), gpui::px(sy)),
+                    size: gpui::size(gpui::px(sw), gpui::px(sh)),
+                },
+                true,
+                false,
+                false,
+            );
+            expose_opts.focus = false;
+            let open_t = std::time::Instant::now();
+            windows.expose_window = cx
+                .open_window(expose_opts, move |window, cx| {
+                    crate::chrome::install(
+                        window,
+                        Some(cx),
+                        "mission-control",
+                        crate::chrome::Kind::Overlay,
+                    );
+                    hide_auxiliary_window(window);
+                    cx.new(|_cx| MissionControlView::new(expose_model))
+                })
+                .inspect_err(|e| error!("window 'expose' failed to open: {e:#}"))
+                .ok();
+            crate::diag::window_opened("expose", open_t);
         }
-
-        let expose_model = shell.expose.clone();
-        let mut expose_opts = theme.shell_window_options(
-            gpui::Bounds {
-                origin: gpui::point(gpui::px(sx), gpui::px(sy)),
-                size: gpui::size(gpui::px(sw), gpui::px(sh)),
-            },
-            true,
-            false,
-            false,
-        );
-        expose_opts.focus = false;
-        let open_t = std::time::Instant::now();
-        windows.expose_window = cx
-            .open_window(expose_opts, move |window, cx| {
-                crate::chrome::install(
-                    window,
-                    Some(cx),
-                    "mission-control",
-                    crate::chrome::Kind::Overlay,
-                );
-                hide_auxiliary_window(window);
-                cx.new(|_cx| MissionControlView::new(expose_model))
-            })
-            .inspect_err(|e| error!("window 'expose' failed to open: {e:#}"))
-            .ok();
-        crate::diag::window_opened("expose", open_t);
     }
 
-    if let Some(explorer) = handle.explorer.take() {
-        let open_t = std::time::Instant::now();
-        windows.explorer_window = cx
-            .open_window(
-                theme.blurred_window_options(gpui::Bounds {
-                    origin: gpui::point(gpui::px(explorer_x), gpui::px(explorer_y)),
-                    size: gpui::size(gpui::px(explorer_w), gpui::px(explorer_h)),
-                }),
-                move |window, cx| {
-                    crate::chrome::install(window, Some(cx), "files", crate::chrome::Kind::App);
-                    cx.new(|_cx| ExplorerView::new(explorer.window))
-                },
-            )
-            .inspect_err(|e| error!("window 'explorer' failed to open: {e:#}"))
-            .ok();
-        crate::diag::window_opened("explorer", open_t);
+    if standalone {
+        if let Some(explorer) = handle.explorer.take() {
+            let open_t = std::time::Instant::now();
+            windows.explorer_window = cx
+                .open_window(
+                    theme.blurred_window_options(gpui::Bounds {
+                        origin: gpui::point(gpui::px(explorer_x), gpui::px(explorer_y)),
+                        size: gpui::size(gpui::px(explorer_w), gpui::px(explorer_h)),
+                    }),
+                    move |window, cx| {
+                        crate::chrome::install(window, Some(cx), "files", crate::chrome::Kind::App);
+                        cx.new(|_cx| ExplorerView::new(explorer.window))
+                    },
+                )
+                .inspect_err(|e| error!("window 'explorer' failed to open: {e:#}"))
+                .ok();
+            crate::diag::window_opened("explorer", open_t);
+        }
     }
 
-    if let Some(privacy) = &handle.privacy {
-        let dash_vm = privacy.dashboard.clone();
-        let open_t = std::time::Instant::now();
-        windows.privacy_dashboard_window = cx
-            .open_window(
-                theme.blurred_window_options(gpui::Bounds {
-                    origin: gpui::point(gpui::px(privacy_x), gpui::px(privacy_y)),
-                    size: gpui::size(gpui::px(privacy_w), gpui::px(privacy_h)),
-                }),
-                move |window, cx| {
-                    crate::chrome::install(window, Some(cx), "privacy", crate::chrome::Kind::App);
-                    cx.new(|_cx| PrivacyDashboardView::new(dash_vm))
-                },
-            )
-            .inspect_err(|e| error!("window 'privacy_dashboard' failed to open: {e:#}"))
-            .ok();
-        crate::diag::window_opened("privacy_dashboard", open_t);
+    if standalone {
+        if let Some(privacy) = &handle.privacy {
+            let dash_vm = privacy.dashboard.clone();
+            let open_t = std::time::Instant::now();
+            windows.privacy_dashboard_window = cx
+                .open_window(
+                    theme.blurred_window_options(gpui::Bounds {
+                        origin: gpui::point(gpui::px(privacy_x), gpui::px(privacy_y)),
+                        size: gpui::size(gpui::px(privacy_w), gpui::px(privacy_h)),
+                    }),
+                    move |window, cx| {
+                        crate::chrome::install(
+                            window,
+                            Some(cx),
+                            "privacy",
+                            crate::chrome::Kind::App,
+                        );
+                        cx.new(|_cx| PrivacyDashboardView::new(dash_vm))
+                    },
+                )
+                .inspect_err(|e| error!("window 'privacy_dashboard' failed to open: {e:#}"))
+                .ok();
+            crate::diag::window_opened("privacy_dashboard", open_t);
+        }
     }
 
     // Opened last so it stacks above every other Nexus surface, but it stays
@@ -591,7 +629,9 @@ pub fn open_gpui_windows(cx: &mut gpui::App, handle: &mut SessionHandle) -> Gpui
         false,
     );
     motion_opts.focus = false;
-    if crate::diag::safe_mode() {
+    if !standalone {
+        info!("fluidwin shell: Nexus motion overlay not created (FluidWin owns window motion)");
+    } else if crate::diag::safe_mode() {
         warn!("safe mode: motion overlay not created");
     } else {
         let open_t = std::time::Instant::now();
@@ -619,7 +659,7 @@ pub fn open_gpui_windows(cx: &mut gpui::App, handle: &mut SessionHandle) -> Gpui
     }
 
     install_shell_launch(&windows, cx);
-    install_island_hooks(&windows, cx);
+    install_island_hooks(&windows, cx, mode);
     // The motion overlay is created last and would cover the pill. Lift the
     // island after every other window exists.
     if let Some(island) = windows.island_window {
@@ -639,10 +679,20 @@ pub fn open_gpui_windows(cx: &mut gpui::App, handle: &mut SessionHandle) -> Gpui
     windows
 }
 
-/// Let the island assistant open Spotlight with a query.
-fn install_island_hooks(windows: &GpuiSessionWindows, cx: &mut gpui::App) {
+/// Let the island assistant open search with a query.
+///
+/// In standalone Nexus mode that is Nexus Spotlight. In FluidWin mode the one
+/// search surface is FluidWin's, so the query crosses the shell boundary as a
+/// UTF-16 `WM_COPYDATA` message to its hidden `FluidWin.Messaggi` window.
+fn install_island_hooks(windows: &GpuiSessionWindows, cx: &mut gpui::App, mode: ShellMode) {
     let spotlight = windows.spotlight_window;
     cx.set_global(nx_shell::IslandHooks::new(move |query, cx| {
+        if mode == ShellMode::FluidWin {
+            if !open_fluidwin_search(query) {
+                warn!("fluidwin shell: search window not found; island query dropped");
+            }
+            return;
+        }
         if let Some(handle) = spotlight {
             let _ = handle.update(cx, |view, window, cx| {
                 if !view.model.is_open() {
@@ -654,6 +704,61 @@ fn install_island_hooks(windows: &GpuiSessionWindows, cx: &mut gpui::App) {
             });
         }
     }));
+}
+
+/// `dwData` signature shared with FluidWin's `WM_COPYDATA` handler ("NXSQ").
+#[cfg(windows)]
+const FLUIDWIN_SEARCH_MAGIC: usize = 0x4E58_5351;
+
+/// Open FluidWin's search surface with `query` already typed, or update the
+/// query when it is already open. Returns false when FluidWin is not running.
+///
+/// `WM_COPYDATA` is the documented cross-process payload for this case; the
+/// receiver copies the buffer synchronously (see `procMessaggi` in FluidWin).
+#[cfg(windows)]
+pub fn open_fluidwin_search(query: &str) -> bool {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_COPYDATA,
+    };
+
+    let hwnd = match unsafe { FindWindowW(w!("FluidWin.Messaggi"), PCWSTR::null()) } {
+        Ok(hwnd) => hwnd,
+        Err(_) => return false,
+    };
+
+    // 512 code units is FluidWin's search-field limit; the null terminator is
+    // included so the receiver can accept both terminated and raw buffers.
+    let mut data: Vec<u16> = query
+        .encode_utf16()
+        .take(512)
+        .chain(std::iter::once(0))
+        .collect();
+    let cds = COPYDATASTRUCT {
+        dwData: FLUIDWIN_SEARCH_MAGIC,
+        cbData: (data.len() * std::mem::size_of::<u16>()) as u32,
+        lpData: data.as_mut_ptr().cast(),
+    };
+    let mut result = 0usize;
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM((&cds as *const COPYDATASTRUCT).cast::<std::ffi::c_void>() as isize),
+            SMTO_ABORTIFHUNG,
+            250,
+            Some(&mut result),
+        )
+    };
+    sent.0 != 0
+}
+
+#[cfg(not(windows))]
+pub fn open_fluidwin_search(_query: &str) -> bool {
+    false
 }
 
 fn install_shell_launch(windows: &GpuiSessionWindows, cx: &mut gpui::App) {
@@ -998,6 +1103,22 @@ mod tests {
             assert!(windows.privacy_dashboard_window.is_some());
             assert!(windows.motion_window.is_some());
             assert!(windows.dock_rect.w > 0.0 && windows.island_rect.w > 0.0);
+        });
+    }
+
+    #[gpui::test]
+    fn test_fluidwin_shell_opens_only_the_island(cx: &mut gpui::TestAppContext) {
+        let mut session = start_session();
+        cx.update(|cx| {
+            let windows = open_gpui_windows_for_mode(cx, &mut session, ShellMode::FluidWin);
+            assert!(windows.island_window.is_some(), "island is Nexus's surface");
+            assert!(!windows.none_open());
+            assert!(windows.dock_window.is_none(), "FluidWin owns the dock");
+            assert!(windows.spotlight_window.is_none(), "FluidWin owns search");
+            assert!(windows.expose_window.is_none(), "FluidWin owns overview");
+            assert!(windows.explorer_window.is_none());
+            assert!(windows.privacy_dashboard_window.is_none());
+            assert!(windows.motion_window.is_none(), "FluidWin owns window motion");
         });
     }
 

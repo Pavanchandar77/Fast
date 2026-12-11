@@ -3,6 +3,7 @@
 
 #[cfg(windows)]
 mod imp {
+    use nexus_model::config::ShellMode;
     use os_compositor::hooks::WinEventListener;
     use os_compositor::hotkeys::{pump_messages, GlobalKeyboardHook, HotkeyAction};
     use os_compositor::manager::WindowManager;
@@ -189,9 +190,38 @@ mod imp {
                 let _ = std::fs::remove_file(lock);
             });
 
-        // 0d. Mid-session Explorer.exe and DWM restart watcher
+        // 0d. Mid-session Explorer.exe and DWM restart watcher. The handler is
+        // installed after the shell mode is known (below), because re-arming
+        // taskbar suppression would fight FluidWin's own shell.
+
+        // 1. Locate and watch declarative configuration
+        let config_path = find_config_path();
+        info!("Loading system configuration from: {:?}", config_path);
+
+        let (watcher, config_rx) = ConfigWatcher::new(&config_path)?;
+        let initial_config = watcher.get();
+        let config_arc = Arc::new(RwLock::new(initial_config));
+        // The shell is selected once at startup: switching it live would mean
+        // tearing down one shell's windows while the other is still drawing.
+        let shell_mode = match shell_mode_arg(std::env::args()) {
+            Some(mode) => {
+                info!("--shell={} overrides the configured shell", mode.as_str());
+                config_arc.write().shell.mode = mode;
+                mode
+            }
+            None => config_arc.read().shell.mode,
+        };
+        info!("shell mode: {}", shell_mode.as_str());
+        let fail_safe = os_config::parse_or_default(&config_arc.read().general.fail_safe_hotkey);
+
+        // 0d. Mid-session Explorer.exe and DWM restart watcher. Only the
+        // standalone Nexus shell re-hides the taskbar; with FluidWin the
+        // native taskbar is part of the supported desktop.
         let restart_handler = Arc::new(nx_compat::RestartHandler::new(
-            nx_compat::RestartConfig::default(),
+            nx_compat::RestartConfig {
+                auto_suppress_taskbar: shell_mode == ShellMode::Nexus,
+                ..nx_compat::RestartConfig::default()
+            },
             notices,
         ));
         let taskbar_created_msg = restart_handler.register_taskbar_created_message();
@@ -204,15 +234,6 @@ mod imp {
                 let _ = rh_clone.handle_dwm_restart(&nx_compat::LiveProbeProvider);
             }
         });
-
-        // 1. Locate and watch declarative configuration
-        let config_path = find_config_path();
-        info!("Loading system configuration from: {:?}", config_path);
-
-        let (watcher, config_rx) = ConfigWatcher::new(&config_path)?;
-        let initial_config = watcher.get();
-        let config_arc = Arc::new(RwLock::new(initial_config));
-        let fail_safe = os_config::parse_or_default(&config_arc.read().general.fail_safe_hotkey);
 
         // The keyboard hook is installed before any system mutation. If it cannot
         // be installed, startup stops and the drop guard restores the journal.
@@ -254,7 +275,7 @@ mod imp {
 
         // 6. Enumerate and ingest all existing desktop windows into the compositor
         info!("Scanning initial desktop surface hierarchy...");
-        let existing = if safe {
+        let existing = if safe || shell_mode == ShellMode::FluidWin {
             Vec::new()
         } else {
             enumerate_existing_windows(wm.clone())
@@ -267,7 +288,7 @@ mod imp {
             if !fg.0.is_null() {
                 let handle = WindowHandle::new(fg);
                 governor.on_foreground_changed(handle);
-                if !safe {
+                if !safe && shell_mode == ShellMode::Nexus {
                     wm.write().set_foreground(handle);
                 }
             }
@@ -276,6 +297,8 @@ mod imp {
         // 7. Enforce Hollowed Shell Trick: suppress explorer taskbar surfaces if configured
         if safe {
             warn!("safe mode: native taskbar left visible");
+        } else if shell_mode == ShellMode::FluidWin {
+            info!("fluidwin shell: native taskbar stays visible");
         } else if config_arc.read().compositor.suppress_native_taskbar {
             if let Err(e) = HollowShellManager::suppress_taskbar() {
                 warn!("Could not suppress native taskbar: {:?}", e);
@@ -293,6 +316,7 @@ mod imp {
             motion,
             _keyboard_hook: keyboard_hook,
             safe,
+            shell_mode,
             hotkey_rx,
             _win_event_listener: win_event_listener,
             win_event_rx,
@@ -313,7 +337,7 @@ mod imp {
             let mut session = diag::timed("start_session", 500, os_session::startup::start_session);
             info!("session surfaces: {}", session.summary());
             let windows = diag::timed("open_gpui_windows", 400, || {
-                os_session::startup::open_gpui_windows(cx, &mut session)
+                os_session::startup::open_gpui_windows_for_mode(cx, &mut session, shell_mode)
             });
             info!("GPUI windows: {}", windows.describe());
             if selftest {
@@ -455,6 +479,7 @@ mod imp {
         motion: os_session::motion_bridge::MotionBridge,
         _keyboard_hook: Option<GlobalKeyboardHook>,
         safe: bool,
+        shell_mode: ShellMode,
         hotkey_rx: crossbeam_channel::Receiver<HotkeyAction>,
         _win_event_listener: WinEventListener,
         win_event_rx: crossbeam_channel::Receiver<os_compositor::hooks::WindowEvent>,
@@ -474,22 +499,31 @@ mod imp {
             running: Arc<AtomicBool>,
         ) {
             // Create the focus-border overlay on this thread so the HWND has
-            // the compositor loop's thread affinity.
-            info!("Initializing Single Shared GPU Context (DX12 / Vulkan)...");
-            let gpu = match GpuContext::new() {
-                Ok(g) => Some(g),
-                Err(e) => {
-                    warn!("GPU rendering initialization bypassed: {:?}", e);
-                    None
+            // the compositor loop's thread affinity. FluidWin paints its own
+            // focus/hover effects, so Nexus must not add a second border.
+            let safe = self.safe;
+            let gpu = if self.shell_mode == ShellMode::FluidWin {
+                None
+            } else {
+                info!("Initializing Single Shared GPU Context (DX12 / Vulkan)...");
+                match GpuContext::new() {
+                    Ok(g) => Some(g),
+                    Err(e) => {
+                        warn!("GPU rendering initialization bypassed: {:?}", e);
+                        None
+                    }
                 }
             };
-            let safe = self.safe;
-            let mut border_overlay = gpu.as_ref().filter(|_| !safe).and_then(|g| {
-                let hwnd = create_border_overlay_window().ok()?;
-                let spring_cfg =
-                    WindowManager::to_spring_config(&self.config_arc.read().compositor.spring);
-                BorderOverlay::new(g.clone(), hwnd, spring_cfg).ok()
-            });
+            let mut border_overlay = if self.shell_mode == ShellMode::FluidWin {
+                None
+            } else {
+                gpu.as_ref().filter(|_| !safe).and_then(|g| {
+                    let hwnd = create_border_overlay_window().ok()?;
+                    let spring_cfg =
+                        WindowManager::to_spring_config(&self.config_arc.read().compositor.spring);
+                    BorderOverlay::new(g.clone(), hwnd, spring_cfg).ok()
+                })
+            };
 
             info!("✨ Nexus-OS Active: Entering 120Hz Compositor Event Loop");
             let mut last_frame = Instant::now();
@@ -529,7 +563,7 @@ mod imp {
                         }
                         _ => {}
                     }
-                    if self.safe {
+                    if self.safe || self.shell_mode == ShellMode::FluidWin {
                         continue;
                     }
                     let floating = self.compositor_config.read().layout == "floating";
@@ -550,18 +584,30 @@ mod imp {
                             info!("Hotkey: Launching terminal...");
                             let _ = std::process::Command::new("powershell.exe").spawn();
                         }
-                        HotkeyAction::Custom(ref name) if name == "motion:switcher" => {
+                        HotkeyAction::Custom(ref name)
+                            if name == "motion:switcher" && self.shell_mode == ShellMode::Nexus =>
+                        {
                             let _ = ui_tx.send(SessionUiEvent::Motion(self.motion.switcher()));
                         }
-                        HotkeyAction::Custom(ref name) if name == "motion:mission_control" => {
+                        HotkeyAction::Custom(ref name)
+                            if name == "motion:mission_control"
+                                && self.shell_mode == ShellMode::Nexus =>
+                        {
                             let _ =
                                 ui_tx.send(SessionUiEvent::Motion(self.motion.mission_control()));
                         }
                         HotkeyAction::CommandBar => {
-                            info!("Hotkey: Toggle GPUI SpotlightView");
-                            let _ = ui_tx.send(SessionUiEvent::ToggleSpotlight);
+                            if self.shell_mode == ShellMode::FluidWin {
+                                info!("Hotkey: open FluidWin search");
+                                let _ = os_session::startup::open_fluidwin_search("");
+                            } else {
+                                info!("Hotkey: Toggle GPUI SpotlightView");
+                                let _ = ui_tx.send(SessionUiEvent::ToggleSpotlight);
+                            }
                         }
-                        HotkeyAction::Custom(ref name) if name == "shell:clipboard" => {
+                        HotkeyAction::Custom(ref name)
+                            if name == "shell:clipboard" && self.shell_mode == ShellMode::Nexus =>
+                        {
                             info!("Hotkey: clipboard history");
                             let _ = ui_tx.send(SessionUiEvent::SpotlightWith("cb "));
                         }
@@ -570,7 +616,9 @@ mod imp {
                             let _ = ui_tx.send(SessionUiEvent::ToggleAssistant);
                         }
                         other => {
-                            self.wm.write().handle_hotkey(other);
+                            if self.shell_mode == ShellMode::Nexus {
+                                self.wm.write().handle_hotkey(other);
+                            }
                         }
                     }
                 }
@@ -578,6 +626,12 @@ mod imp {
                 // Drain live config hot-reloads (<10ms)
                 while let Ok(new_cfg) = self.config_rx.try_recv() {
                     info!("Applying hot-reloaded configuration to Compositor and Governor...");
+                    if new_cfg.shell.mode != self.shell_mode {
+                        warn!(
+                            "[shell] mode changes require a restart; keeping {}",
+                            self.shell_mode.as_str()
+                        );
+                    }
                     *self.compositor_config.write() = new_cfg.compositor.clone();
                     *self.governor_config.write() = new_cfg.governor.clone();
                     os_compositor::hotkeys::GlobalKeyboardHook::update_keybindings(
@@ -585,12 +639,14 @@ mod imp {
                     );
                     let active_ws = self.wm.read().active_workspace();
                     *self.config_arc.write() = new_cfg;
-                    self.wm.write().retile_workspace(active_ws);
+                    if self.shell_mode == ShellMode::Nexus {
+                        self.wm.write().retile_workspace(active_ws);
+                    }
                 }
 
                 // Hot corners: top-left Mission Control, top-right Spotlight,
-                // bottom-right Show Desktop.
-                if !self.safe {
+                // bottom-right Show Desktop. FluidWin owns the screen edges.
+                if !self.safe && self.shell_mode == ShellMode::Nexus {
                     let now_ms = hot_epoch.elapsed().as_millis() as u64;
                     match nx_shell::hot_corners::poll(&mut hot, now_ms) {
                         Some(nx_shell::hot_corners::Corner::TopLeft) => {
@@ -611,14 +667,21 @@ mod imp {
                 }
 
                 let mut busy = false;
-                for msg in self.motion.tick().into_iter().filter(|_| !self.safe) {
+                for msg in self
+                    .motion
+                    .tick()
+                    .into_iter()
+                    .filter(|_| !self.safe && self.shell_mode == ShellMode::Nexus)
+                {
                     busy = true;
                     let _ = ui_tx.send(SessionUiEvent::Motion(msg));
                 }
 
                 // Step Spring Physics solver and reposition windows at 120Hz
-                busy |= self.wm.read().animating();
-                self.wm.write().update_animations(dt);
+                if self.shell_mode == ShellMode::Nexus {
+                    busy |= self.wm.read().animating();
+                    self.wm.write().update_animations(dt);
+                }
 
                 // Update and Render GPU Shell Surfaces (focus border overlay only)
                 if let Some(bo) = &mut border_overlay {
@@ -691,6 +754,18 @@ mod imp {
             }
             Some(SingleInstance(handle))
         }
+    }
+
+    /// `--shell=nexus|fluidwin` overrides `[shell] mode` for this launch.
+    fn shell_mode_arg<I: IntoIterator<Item = String>>(args: I) -> Option<ShellMode> {
+        args.into_iter().find_map(|arg| {
+            let value = arg.strip_prefix("--shell=")?;
+            let mode = ShellMode::parse(value);
+            if mode.is_none() {
+                warn!("unknown --shell value {value:?}; expected 'nexus' or 'fluidwin'");
+            }
+            mode
+        })
     }
 
     fn find_config_path() -> PathBuf {

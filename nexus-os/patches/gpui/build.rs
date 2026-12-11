@@ -266,6 +266,12 @@ mod windows {
 
     #[cfg(feature = "windows-manifest")]
     fn embed_resource() {
+        // On a Windows host, embed-resource runs RC.EXE regardless of the
+        // target and leaves a raw .res file, which GNU ld (windows-gnu)
+        // cannot link. The manifest is optional; MSVC still gets it.
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+            return;
+        }
         let manifest = std::path::Path::new("resources/windows/gpui.manifest.xml");
         let rc_file = std::path::Path::new("resources/windows/gpui.rc");
         println!("cargo:rerun-if-changed={}", manifest.display());

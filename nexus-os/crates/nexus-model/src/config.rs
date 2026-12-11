@@ -12,6 +12,12 @@ pub struct SystemConfig {
     #[serde(default)]
     pub general: GeneralConfig,
 
+    /// Which process owns the visible shell. `nexus` keeps the current
+    /// standalone desktop; `fluidwin` runs Nexus as the island/AI core next
+    /// to the FluidWin shell (dock, search, overview, snap).
+    #[serde(default)]
+    pub shell: ShellConfig,
+
     #[serde(default)]
     pub compositor: CompositorConfig,
 
@@ -29,6 +35,41 @@ pub struct SystemConfig {
 
     #[serde(default)]
     pub keybindings: KeybindingsConfig,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellMode {
+    /// Nexus draws the complete shell (current behaviour).
+    #[default]
+    Nexus,
+    /// FluidWin owns dock, search, overview and window management; Nexus
+    /// runs only the Dynamic Island and its Rust core.
+    #[serde(rename = "fluidwin", alias = "fluid_win", alias = "fluid-win")]
+    FluidWin,
+}
+
+impl ShellMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "nexus" => Some(Self::Nexus),
+            "fluidwin" | "fluid-win" | "fluid_win" => Some(Self::FluidWin),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nexus => "nexus",
+            Self::FluidWin => "fluidwin",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ShellConfig {
+    pub mode: ShellMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -623,6 +664,26 @@ mod tests {
     fn test_default_config_is_valid() {
         let config = SystemConfig::default();
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn shell_defaults_to_nexus() {
+        let config = SystemConfig::default();
+        assert_eq!(config.shell.mode, ShellMode::Nexus);
+    }
+
+    #[test]
+    fn shell_mode_parses_from_config() {
+        let config = SystemConfig::parse("[shell]\nmode = \"fluidwin\"\n").unwrap();
+        assert_eq!(config.shell.mode, ShellMode::FluidWin);
+        assert_eq!(ShellMode::parse(" FluidWin "), Some(ShellMode::FluidWin));
+        assert_eq!(ShellMode::parse("nexus"), Some(ShellMode::Nexus));
+        assert_eq!(ShellMode::parse("other"), None);
+    }
+
+    #[test]
+    fn shell_mode_rejects_unknown_value() {
+        assert!(SystemConfig::parse("[shell]\nmode = \"other\"\n").is_err());
     }
 
     #[test]

@@ -34,5 +34,6 @@ mod tests {
             .eq_ignore_ascii_case("High"));
         assert!(cfg.governor.priority_whitelist.is_empty());
         assert_eq!(cfg.general.fail_safe_hotkey, "Ctrl+Alt+Shift+Esc");
+        assert_eq!(cfg.shell.mode, ShellMode::Nexus);
     }
 }
