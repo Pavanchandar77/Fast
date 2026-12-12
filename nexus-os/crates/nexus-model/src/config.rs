@@ -12,9 +12,9 @@ pub struct SystemConfig {
     #[serde(default)]
     pub general: GeneralConfig,
 
-    /// Which process owns the visible shell. `nexus` keeps the current
-    /// standalone desktop; `fluidwin` runs Nexus as the island/AI core next
-    /// to the FluidWin shell (dock, search, overview, snap).
+    /// Which process owns the visible shell. Nexus draws the whole desktop.
+    /// The old `fluidwin` value still parses, and [`ShellMode::drawn`] runs it
+    /// as Nexus so a second shell is never launched.
     #[serde(default)]
     pub shell: ShellConfig,
 
@@ -40,11 +40,11 @@ pub struct SystemConfig {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellMode {
-    /// Nexus draws the complete shell (current behaviour).
+    /// Nexus draws the complete shell.
     #[default]
     Nexus,
-    /// FluidWin owns dock, search, overview and window management; Nexus
-    /// runs only the Dynamic Island and its Rust core.
+    /// Accepted so older configs still load. [`ShellMode::drawn`] maps this
+    /// to [`ShellMode::Nexus`]. FluidWin.exe is not launched.
     #[serde(rename = "fluidwin", alias = "fluid_win", alias = "fluid-win")]
     FluidWin,
 }
@@ -63,6 +63,11 @@ impl ShellMode {
             Self::Nexus => "nexus",
             Self::FluidWin => "fluidwin",
         }
+    }
+
+    /// The shell this process draws. One desktop, owned by Nexus.
+    pub fn drawn(self) -> Self {
+        Self::Nexus
     }
 }
 
@@ -676,6 +681,8 @@ mod tests {
     fn shell_mode_parses_from_config() {
         let config = SystemConfig::parse("[shell]\nmode = \"fluidwin\"\n").unwrap();
         assert_eq!(config.shell.mode, ShellMode::FluidWin);
+        assert_eq!(config.shell.mode.drawn(), ShellMode::Nexus);
+        assert_eq!(ShellMode::Nexus.drawn(), ShellMode::Nexus);
         assert_eq!(ShellMode::parse(" FluidWin "), Some(ShellMode::FluidWin));
         assert_eq!(ShellMode::parse("nexus"), Some(ShellMode::Nexus));
         assert_eq!(ShellMode::parse("other"), None);

@@ -1,9 +1,29 @@
 use nx_privacy::backup::BackupEntry;
 use nx_privacy::killswitch::KillSwitchConfig;
-use nx_privacy::shield::{PrivacyShield, PrivacyShieldConfig};
+use nx_privacy::shield::{PrivacyDepth, PrivacyShield, PrivacyShieldConfig};
 use nx_privacy::system::{FakeSystem, SystemBackend};
 use nx_privacy::telemetry::TelemetryKillOptions;
 use nx_privacy::wfp::WfpRule;
+
+#[test]
+fn minimal_depth_is_smaller_than_the_full_shield() {
+    let sys = FakeSystem::windows_default();
+    let shield = PrivacyShield::default();
+    let minimal = shield.plan_depth(PrivacyDepth::Minimal, &sys).unwrap();
+    let telemetry = shield.plan_depth(PrivacyDepth::Telemetry, &sys).unwrap();
+    let chosen = shield.plan_depth(PrivacyDepth::Chosen, &sys).unwrap();
+    assert!(minimal.len() > 0);
+    assert!(telemetry.len() > minimal.len());
+    assert!(chosen.len() > telemetry.len());
+    let advanced = shield.plan_depth(PrivacyDepth::Advanced, &sys).unwrap();
+    let text = advanced.describe().join("\n");
+    assert_eq!(advanced.len(), 2);
+    assert!(text.contains("Widgets"));
+    assert!(text.contains("OneDrive"));
+    assert!(text.contains("Files stay"));
+    assert!(!text.to_ascii_lowercase().contains("camera"));
+    assert!(chosen.len() > advanced.len());
+}
 
 #[test]
 fn test_privacy_shield_default_config() {

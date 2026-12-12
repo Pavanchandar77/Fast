@@ -181,6 +181,29 @@ pub fn make_click_through(raw: isize) {
     }
 }
 
+/// Park a window on the top edge, centered, without activating it or changing its size.
+/// `x` and `y` are logical pixels. `scale` is the window scale factor.
+pub fn place_top_center(raw: isize, scale: f32, x: f32, y: f32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let x = (x * scale).round() as i32;
+    let y = (y * scale).round() as i32;
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd(raw),
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
 /// Keep a shell window above fullscreen apps without activating it.
 pub fn raise_topmost(window: &mut gpui::Window) {
     if let Some(raw) = gpui_hwnd(window) {
@@ -236,6 +259,13 @@ pub fn set_click_through(raw: isize, on: bool) {
 }
 
 pub fn gpui_hwnd(window: &gpui::Window) -> Option<isize> {
+    // The GPUI test window panics instead of returning HandleError.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hwnd_of(window)))
+        .ok()
+        .flatten()
+}
+
+fn hwnd_of(window: &gpui::Window) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let handle = HasWindowHandle::window_handle(window).ok()?;
     match handle.as_raw() {

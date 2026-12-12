@@ -23,7 +23,7 @@ pub use error::ShieldError;
 pub use hosts::{HostsPlanner, BLOCK_END_MARKER, BLOCK_START_MARKER};
 pub use killswitch::{KillSwitchConfig, KillSwitchPlanner, PrivacyDevice};
 pub use plan::{DryRunDiff, DryRunReport, MutationPlan, MutationStep};
-pub use shield::{PrivacyShield, PrivacyShieldConfig};
+pub use shield::{PrivacyDepth, PrivacyShield, PrivacyShieldConfig};
 pub use system::{
     FakeSystem, RegistryHive, RegistryValue, ServiceStartType, ServiceState, ServiceStatus,
     SystemBackend, TaskState,

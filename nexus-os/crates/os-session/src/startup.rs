@@ -338,16 +338,16 @@ pub fn open_gpui_windows(cx: &mut gpui::App, handle: &mut SessionHandle) -> Gpui
     open_gpui_windows_for_mode(cx, handle, ShellMode::Nexus)
 }
 
-/// Open the windows owned by the selected shell mode.
-///
-/// `ShellMode::FluidWin` deliberately opens only the Dynamic Island: FluidWin
-/// already owns the dock, search, overview, Files and privacy surfaces. Opening
-/// the Nexus equivalents would create a second shell on the same desktop.
+/// Open the Nexus desktop. An old FluidWin request still opens this same shell.
 pub fn open_gpui_windows_for_mode(
     cx: &mut gpui::App,
     handle: &mut SessionHandle,
     mode: ShellMode,
 ) -> GpuiSessionWindows {
+    if mode == ShellMode::FluidWin {
+        info!("shell mode fluidwin is retired; Nexus draws the whole desktop");
+    }
+    let mode = mode.drawn();
     let standalone = mode == ShellMode::Nexus;
     let theme = Theme::stealth();
     if !cx.has_global::<Theme>() {
@@ -378,8 +378,8 @@ pub fn open_gpui_windows_for_mode(
     let sw = f32::from(screen.size.width);
     let sh = f32::from(screen.size.height);
 
-    let island_w = 680.0;
-    let island_h = nx_shell::COLLAPSED_HEIGHT;
+    let island_w = nx_shell::NOTCH_WIDTH;
+    let island_h = nx_shell::SLIT_HEIGHT;
     let island_x = sx + ((sw - island_w) * 0.5).max(0.0);
     // The island hugs the top edge so the fullscreen slit can sit flush.
     let island_y = sy;
@@ -641,11 +641,8 @@ pub fn open_gpui_windows_for_mode(
                 #[cfg(windows)]
                 {
                     nx_shell::capture::set_overlay_visible(window, false);
-                    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                    if let Ok(handle) = HasWindowHandle::window_handle(window) {
-                        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                            nx_shell::capture::keep_overlay_hidden(win32.hwnd.get());
-                        }
+                    if let Some(raw) = nx_shell::capture::gpui_hwnd(window) {
+                        nx_shell::capture::keep_overlay_hidden(raw);
                     }
                 }
                 cx.new(|_cx| MotionOverlayView::new((sx, sy), work, motion_prefs(false, 1.0)))
@@ -1107,18 +1104,17 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_fluidwin_shell_opens_only_the_island(cx: &mut gpui::TestAppContext) {
+    fn retired_fluidwin_request_still_opens_the_nexus_shell(cx: &mut gpui::TestAppContext) {
         let mut session = start_session();
         cx.update(|cx| {
             let windows = open_gpui_windows_for_mode(cx, &mut session, ShellMode::FluidWin);
-            assert!(windows.island_window.is_some(), "island is Nexus's surface");
-            assert!(!windows.none_open());
-            assert!(windows.dock_window.is_none(), "FluidWin owns the dock");
-            assert!(windows.spotlight_window.is_none(), "FluidWin owns search");
-            assert!(windows.expose_window.is_none(), "FluidWin owns overview");
-            assert!(windows.explorer_window.is_none());
-            assert!(windows.privacy_dashboard_window.is_none());
-            assert!(windows.motion_window.is_none(), "FluidWin owns window motion");
+            assert!(windows.island_window.is_some());
+            assert!(windows.dock_window.is_some());
+            assert!(windows.spotlight_window.is_some());
+            assert!(windows.expose_window.is_some());
+            assert!(windows.explorer_window.is_some());
+            assert!(windows.privacy_dashboard_window.is_some());
+            assert!(windows.motion_window.is_some());
         });
     }
 

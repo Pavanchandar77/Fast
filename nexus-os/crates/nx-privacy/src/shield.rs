@@ -5,10 +5,27 @@ use crate::error::ShieldError;
 use crate::hosts::HostsPlanner;
 use crate::killswitch::{KillSwitchConfig, KillSwitchPlanner};
 use crate::plan::{DryRunReport, MutationPlan, MutationStep};
-use crate::system::SystemBackend;
+use crate::system::{RegistryHive, RegistryValue, SystemBackend};
 use crate::telemetry::{TelemetryKillOptions, TelemetryPlanner};
 use crate::trackers::{AD_AND_TRACKER_HOSTS, TELEMETRY_HOSTS};
 use crate::wfp::{WfpEngine, WfpRule};
+
+/// Depth of a privacy apply. Minimal is safe to run from one button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyDepth {
+    Minimal,
+    /// Full shield the user opted into one tweak at a time.
+    Chosen,
+    /// Stricter telemetry only: services, tasks, policies, advertising id,
+    /// activity history, Copilot, Recall, and telemetry hosts.
+    /// Does not remove apps and does not touch camera or microphone consent.
+    Telemetry,
+    /// Hide the Widgets taskbar button and stop OneDrive sync.
+    /// Files stay. OneDrive is not uninstalled. AppX packages stay.
+    /// Camera, microphone, and location consent are not changed.
+    Advanced,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivacyShieldConfig {
@@ -38,6 +55,26 @@ pub struct PrivacyShield {
     wfp_engine: WfpEngine,
 }
 
+/// Two registry writes. No uninstall, no AppX removal, no camera consent.
+fn advanced_plan() -> Result<MutationPlan, ShieldError> {
+    let mut plan = MutationPlan::new();
+    plan.push(MutationStep::SetRegistry {
+        hive: RegistryHive::Hkcu,
+        subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced".into(),
+        value_name: "TaskbarDa".into(),
+        target: RegistryValue::Dword(0),
+        description: "Hide the Widgets button on the taskbar".into(),
+    });
+    plan.push(MutationStep::SetRegistry {
+        hive: RegistryHive::Hklm,
+        subkey: r"SOFTWARE\Policies\Microsoft\Windows\OneDrive".into(),
+        value_name: "DisableFileSyncNGSC".into(),
+        target: RegistryValue::Dword(1),
+        description: "Stop OneDrive sync. Files stay on this PC. OneDrive is not removed.".into(),
+    });
+    Ok(plan)
+}
+
 impl Default for PrivacyShield {
     fn default() -> Self {
         Self::new(PrivacyShieldConfig::default())
@@ -64,6 +101,38 @@ impl PrivacyShield {
 
     pub fn wfp_engine_mut(&mut self) -> &mut WfpEngine {
         &mut self.wfp_engine
+    }
+
+    /// How deep a privacy apply goes.
+    ///
+    /// `Minimal` is the only set a single button may run: telemetry service,
+    /// the AllowTelemetry policy, and activity history. `Chosen` is the full
+    /// shield the user opted into one tweak at a time.
+    pub fn plan_depth(
+        &self,
+        depth: PrivacyDepth,
+        backend: &impl SystemBackend,
+    ) -> Result<MutationPlan, ShieldError> {
+        match depth {
+            PrivacyDepth::Minimal => {
+                let minimal = TelemetryKillOptions {
+                    disable_services: true,
+                    disable_scheduled_tasks: false,
+                    disable_telemetry_policies: true,
+                    disable_advertising_id: false,
+                    disable_activity_history: true,
+                    disable_copilot: false,
+                    disable_recall: false,
+                    block_telemetry_hosts: false,
+                };
+                TelemetryPlanner::build_plan(&minimal, backend)
+            }
+            PrivacyDepth::Telemetry => {
+                TelemetryPlanner::build_plan(&TelemetryKillOptions::default(), backend)
+            }
+            PrivacyDepth::Chosen => self.plan(backend),
+            PrivacyDepth::Advanced => advanced_plan(),
+        }
     }
 
     /// Plans all system mutations across telemetry, device kill-switches,

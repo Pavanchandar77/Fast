@@ -94,7 +94,16 @@ pub enum Tool {
     Window {
         op: WindowOp,
     },
+    /// Read the front window and the cursor. Does not send input.
+    Look {},
+    /// Left-click at screen pixels. Needs a confirm tap.
+    Click {
+        x: i32,
+        y: i32,
+    },
     Screenshot {},
+    /// Read on-screen text with Windows OCR. The picture stays on this PC.
+    ReadScreen {},
     LockScreen {},
     WebSearch {
         query: String,
@@ -145,7 +154,10 @@ pub const TOOL_NAMES: &[&str] = &[
     "type_text",
     "press_keys",
     "window",
+    "look",
+    "click",
     "screenshot",
+    "read_screen",
     "lock_screen",
     "web_search",
     "weather",
@@ -174,7 +186,10 @@ pub fn schema_lines() -> String {
         ("type_text", "Type text into the focused window", r#"{"text":"string"}"#),
         ("press_keys", "Press a key chord like ctrl+s or alt+tab", r#"{"keys":"string"}"#),
         ("window", "Act on the focused window", r#"{"op":"minimize|maximize|restore|snap_left|snap_right|center|close"}"#),
+        ("look", "Read the front window title, its rectangle, and the cursor. Call this before click.", "{}"),
+        ("click", "Left-click at screen pixels. Call look first. Needs confirm.", r#"{"x":"integer","y":"integer"}"#),
         ("screenshot", "Take a screenshot", "{}"),
+        ("read_screen", "Read the text on this screen with local OCR. Do not use this to describe the picture.", "{}"),
         ("lock_screen", "Lock the PC", "{}"),
         ("web_search", "Search the web for facts, news or anything not on this PC", r#"{"query":"string"}"#),
         ("weather", "Current weather", r#"{"city":"string"}"#),
@@ -331,6 +346,9 @@ impl Tool {
             Tool::PressKeys { keys } if crate::exec::parse_chord(keys).is_none() => {
                 bad("unknown key chord")
             }
+            Tool::Click { x, y } if *x < -32_000 || *x > 32_000 || *y < -32_000 || *y > 32_000 => {
+                bad("click is off the screen")
+            }
             Tool::WebSearch { query } | Tool::Spotlight { query }
                 if query.trim().is_empty() || query.len() > 300 =>
             {
@@ -344,7 +362,7 @@ impl Tool {
     /// Destructive, irreversible, or "sends something" actions need a confirm.
     pub fn risk(&self) -> Risk {
         match self {
-            Tool::DeleteFile { .. } => Risk::Confirm,
+            Tool::DeleteFile { .. } | Tool::Click { .. } => Risk::Confirm,
             Tool::Power { op } if *op != PowerOp::Sleep => Risk::Confirm,
             Tool::Window {
                 op: WindowOp::Close,
@@ -386,7 +404,10 @@ impl Tool {
             Tool::TypeText { text } => format!("Type “{}”", truncate(text, 40)),
             Tool::PressKeys { keys } => format!("Press {keys}"),
             Tool::Window { op } => format!("Window {op:?}"),
+            Tool::Look {} => "Look at the screen".into(),
+            Tool::Click { x, y } => format!("Click {x},{y}"),
             Tool::Screenshot {} => "Screenshot".into(),
+            Tool::ReadScreen {} => "Read the screen".into(),
             Tool::LockScreen {} => "Lock screen".into(),
             Tool::WebSearch { query } => format!("Search web “{query}”"),
             Tool::Weather { city } => format!("Weather {city}"),

@@ -1,4 +1,4 @@
-//! Dynamic Island: a floating monochrome pill at the top-center of the screen.
+//! Dynamic Island: a small notch on the top edge that opens into a pill.
 //!
 //! Behaviour is inspired by (but does not vendor) MIT-licensed DynamicNotchKit
 //! and NotchDrop, and the hover-to-expand HUD pattern used by Alcove-style
@@ -8,22 +8,26 @@
 use crate::clock::ClockSample;
 
 /// Collapsed pill window height (including transparent padding).
-pub const COLLAPSED_HEIGHT: f32 = 60.0;
+pub const COLLAPSED_HEIGHT: f32 = 32.0;
 /// Expanded control-center window height (assistant + activities + controls).
 pub const EXPANDED_HEIGHT: f32 = 720.0;
 /// Fullscreen slit window height: a few px of pill hugging the top edge.
-pub const SLIT_HEIGHT: f32 = 14.0;
+pub const SLIT_HEIGHT: f32 = 8.0;
+/// Resting notch width. It sits on the top edge and stays out of the way.
+pub const NOTCH_WIDTH: f32 = 52.0;
+/// Open pill window. Taller than the notch, still small.
+pub const PILL_HEIGHT: f32 = 26.0;
 /// Peek (notification / pop-up) window height.
-pub const PEEK_HEIGHT: f32 = 92.0;
+pub const PEEK_HEIGHT: f32 = 44.0;
 /// Island window width.
 pub const ISLAND_WIDTH: f32 = 680.0;
 
 /// What the island is showing right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IslandShape {
-    /// Fullscreen app in front: a thin slit at the very top edge.
+    /// Resting notch, flush with the top edge. This is the usual shape.
     Slit,
-    /// Normal resting pill.
+    /// Opened for a face moment, the agent, or now playing.
     Pill,
     /// A notification / pop-up briefly expanded; retracts on its own.
     Peek,
@@ -35,7 +39,7 @@ impl IslandShape {
     pub fn window_height(self) -> f32 {
         match self {
             IslandShape::Slit => SLIT_HEIGHT,
-            IslandShape::Pill => COLLAPSED_HEIGHT,
+            IslandShape::Pill => PILL_HEIGHT,
             IslandShape::Peek => PEEK_HEIGHT,
             IslandShape::Expanded => EXPANDED_HEIGHT,
         }
@@ -62,8 +66,10 @@ pub struct IslandModel {
     pub expanded: bool,
     /// Pointer is over the island (drives only a subtle highlight).
     pub hovered: bool,
-    /// A fullscreen app is in front: rest as a slit instead of a pill.
+    /// A fullscreen app is in front. The notch is the rest either way.
     pub fullscreen: bool,
+    /// Something needs the small pill: a face moment, the agent, or now playing.
+    pub awake: bool,
     /// Seconds (view clock) until which a peek is shown.
     pub peek_until: Option<f64>,
     last_battery: Option<u8>,
@@ -99,6 +105,7 @@ impl IslandModel {
             expanded: false,
             hovered: false,
             fullscreen: false,
+            awake: false,
             peek_until: None,
             last_battery: None,
             last_charging: None,
@@ -165,10 +172,10 @@ impl IslandModel {
             IslandShape::Expanded
         } else if self.peek_until.is_some_and(|u| now < u) {
             IslandShape::Peek
-        } else if self.fullscreen {
-            IslandShape::Slit
-        } else {
+        } else if self.awake {
             IslandShape::Pill
+        } else {
+            IslandShape::Slit
         }
     }
 
@@ -457,7 +464,7 @@ mod tests {
         let model = IslandModel::new();
         assert!(!model.expanded);
         assert!(model.hour24);
-        assert_eq!(model.shape(0.0), IslandShape::Pill);
+        assert_eq!(model.shape(0.0), IslandShape::Slit);
     }
 
     #[test]
@@ -465,13 +472,24 @@ mod tests {
         let mut m = IslandModel::new();
         m.hover(true);
         assert!(m.hovered);
-        assert_eq!(m.shape(0.0), IslandShape::Pill);
+        assert_eq!(m.shape(0.0), IslandShape::Slit);
         m.click();
         assert_eq!(m.shape(0.0), IslandShape::Expanded);
         m.hover(false);
         assert_eq!(m.shape(0.0), IslandShape::Expanded);
         m.click();
+        assert_eq!(m.shape(0.0), IslandShape::Slit);
+    }
+
+    #[test]
+    fn a_face_moment_opens_the_pill_and_the_notch_returns() {
+        let mut m = IslandModel::new();
+        assert_eq!(m.shape(0.0), IslandShape::Slit);
+        m.awake = true;
         assert_eq!(m.shape(0.0), IslandShape::Pill);
+        m.awake = false;
+        assert_eq!(m.shape(0.0), IslandShape::Slit);
+        assert!(NOTCH_WIDTH <= 56.0);
     }
 
     #[test]
@@ -486,7 +504,7 @@ mod tests {
         m.dismiss();
         assert_eq!(m.shape(0.0), IslandShape::Slit);
         m.set_fullscreen(false);
-        assert_eq!(m.shape(0.0), IslandShape::Pill);
+        assert_eq!(m.shape(0.0), IslandShape::Slit);
     }
 
     #[test]
@@ -499,9 +517,11 @@ mod tests {
         m.set_fullscreen(false);
         m.peek(20.0, 2.0);
         assert_eq!(m.shape(21.0), IslandShape::Peek);
-        assert_eq!(m.shape(22.5), IslandShape::Pill);
+        assert_eq!(m.shape(22.5), IslandShape::Slit);
         assert_eq!(IslandShape::Slit.window_height(), SLIT_HEIGHT);
         const { assert!(SLIT_HEIGHT < 16.0) };
+        const { assert!(NOTCH_WIDTH < 80.0) };
+        const { assert!(PILL_HEIGHT < COLLAPSED_HEIGHT) };
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub mod audit;
 pub mod exec;
 pub mod eyes;
 pub mod intent;
+pub mod live;
 pub mod llm;
 pub mod model_store;
 pub mod tokenizer;

@@ -56,6 +56,33 @@ fn duration_secs(lower: &str) -> Option<u32> {
     }
 }
 
+/// The user wants the words on the screen, read on this PC.
+pub fn wants_screen_text(lower: &str) -> bool {
+    let read = lower.contains("read") || lower.contains("ocr") || lower.contains("transcribe");
+    let screen = lower.contains("screen")
+        || lower.contains("screenshot")
+        || lower.contains("this window");
+    (read && screen)
+        || lower.contains("text on screen")
+        || lower.contains("text on the screen")
+        || lower.contains("text on my screen")
+        || lower.contains("copy the text")
+}
+
+/// The user is asking about this PC's screen, not the web.
+pub fn about_this_desktop(lower: &str) -> bool {
+    lower.contains("my screen")
+        || lower.contains("this screen")
+        || lower.contains("on the screen")
+        || lower.contains("on screen")
+        || lower.contains("my desktop")
+        || lower.contains("this window")
+        || lower.contains("front window")
+        || lower.contains("what's on")
+        || lower.contains("what is on")
+        || lower.contains("what do you see")
+}
+
 pub fn route(text: &str) -> Option<Tool> {
     let lower = text.to_ascii_lowercase();
     let l = lower.as_str();
@@ -63,6 +90,17 @@ pub fn route(text: &str) -> Option<Tool> {
 
     if let Some(about) = about_self(l) {
         return Some(about);
+    }
+
+    // Local OCR. This stays ahead of Look so "read the text on my screen"
+    // is not sent to Grok as a picture.
+    if wants_screen_text(l) {
+        return Some(Tool::ReadScreen {});
+    }
+
+    // Beat the "what is…" web shortcut. "What is on my screen" is local.
+    if about_this_desktop(l) {
+        return Some(Tool::Look {});
     }
 
     if has("search the web")
@@ -154,6 +192,22 @@ pub fn route(text: &str) -> Option<Tool> {
     }
     if has("screenshot") || has("screen shot") {
         return Some(Tool::Screenshot {});
+    }
+    if (has("look") || has("see")) && (has("screen") || has("window") || has("front")) {
+        return Some(Tool::Look {});
+    }
+    if has("click") {
+        let nums: Vec<i32> = text
+            .split(|c: char| !c.is_ascii_digit() && c != '-')
+            .filter_map(|s| s.parse().ok())
+            .take(2)
+            .collect();
+        if nums.len() == 2 {
+            return Some(Tool::Click {
+                x: nums[0],
+                y: nums[1],
+            });
+        }
     }
     if has("lock") && (has("screen") || has("pc") || has("computer")) {
         return Some(Tool::LockScreen {});
@@ -289,6 +343,15 @@ mod tests {
                 text: "I'm Nexus. I live in the Dynamic Island on this Windows machine. Pavan created me. I know this computer: the apps that are open, what's playing, your files, volume, brightness, and the things you ask me to do. I am not a web search wearing a name.".into(),
             })
         );
+        assert!(matches!(route("what is on my screen"), Some(Tool::Look {})));
+        assert!(matches!(route("read the screen"), Some(Tool::ReadScreen {})));
+        assert!(matches!(
+            route("read the text on my screen"),
+            Some(Tool::ReadScreen {})
+        ));
+        assert!(matches!(route("ocr this window"), Some(Tool::ReadScreen {})));
+        assert!(!wants_screen_text("what is on my screen"));
+        assert!(matches!(route("what is rust"), Some(Tool::WebSearch { .. })));
         assert!(matches!(
             route("who is the president"),
             Some(Tool::WebSearch { .. })

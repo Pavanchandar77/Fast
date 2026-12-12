@@ -29,6 +29,8 @@ pub enum Phase {
 pub enum Via {
     Model,
     Rules,
+    /// Streamed from Grok. The key stays on this PC.
+    Live,
 }
 
 impl Via {
@@ -36,6 +38,7 @@ impl Via {
         match self {
             Via::Model => "local model",
             Via::Rules => "rules",
+            Via::Live => "live",
         }
     }
 }
@@ -85,6 +88,7 @@ enum Request {
     Warm,
     Ask(String),
     Confirm(bool),
+    SetLive(bool),
 }
 
 /// Handle owned by the UI.
@@ -123,6 +127,11 @@ impl Assistant {
 
     pub fn confirm(&self, yes: bool) {
         let _ = self.tx.send(Request::Confirm(yes));
+    }
+
+    /// Live mode sends questions to Grok. Desktop commands still run locally.
+    pub fn set_live(&self, on: bool) {
+        let _ = self.tx.send(Request::SetLive(on));
     }
 
     pub fn set_network_allowed(&self, on: bool) {
@@ -174,6 +183,7 @@ struct Worker {
     events: Sender<AgentEvent>,
     network: Arc<AtomicBool>,
     model: Option<LocalModel>,
+    live: bool,
 }
 
 impl Worker {
@@ -182,6 +192,7 @@ impl Worker {
             events,
             network,
             model: None,
+            live: false,
         }
     }
 
@@ -194,14 +205,19 @@ impl Worker {
             std::env::set_var("RAYON_NUM_THREADS", n.get().to_string());
         }
         while let Ok(req) = rx.recv() {
-            if let Request::Warm = req {
-                // Opening the island must not load the model. A free-form
-                // question loads it for that answer, then drops the weights.
-                self.emit(AgentEvent::Phase(Phase::Ready, 0.0));
-            } else if let Request::Ask(prompt) = req {
-                if let Err(e) = self.handle(&prompt, &rx) {
-                    audit::log("error", "-", &e.to_string(), false, "-");
-                    self.emit(AgentEvent::Error(e.to_string()));
+            match req {
+                Request::Warm => {
+                    // Opening the island must not load the model. A free-form
+                    // question loads it for that answer, then drops the weights.
+                    self.emit(AgentEvent::Phase(Phase::Ready, 0.0));
+                }
+                Request::SetLive(on) => self.live = on,
+                Request::Confirm(_) => {}
+                Request::Ask(prompt) => {
+                    if let Err(e) = self.handle(&prompt, &rx) {
+                        audit::log("error", "-", &e.to_string(), false, "-");
+                        self.emit(AgentEvent::Error(e.to_string()));
+                    }
                 }
             }
         }
@@ -239,10 +255,32 @@ impl Worker {
         if prompt.is_empty() {
             return Ok(());
         }
-        // Commands the rule router already understands skip the model. Loading
-        // and decoding the local model is what made a simple ask take so long.
+        if let Some(key) = crate::live::key_command(prompt) {
+            crate::live::save_key(&key)?;
+            self.live = true;
+            audit::log("live_key", "saved", "local file", false, "user");
+            self.emit(AgentEvent::Done {
+                message: "Live key saved on this PC. It is not in the repo.".into(),
+                effects: vec![],
+                sources: vec![],
+                stats: None,
+                via: Via::Live,
+            });
+            return Ok(());
+        }
+        // Commands the rule router already understands skip the model. A live
+        // session still keeps those commands local. Looking at the screen, and
+        // free-form questions, go to Grok with the desktop picture when needed.
         if let Some(tool) = intent::route(prompt) {
-            return self.finish(tool, Via::Rules, None, prompt, rx);
+            if self.live && matches!(tool, Tool::Look {}) {
+                return self.live_reply(prompt, rx, true);
+            }
+            if !(self.live && matches!(tool, Tool::Reply { .. })) {
+                return self.finish(tool, Via::Rules, None, prompt, rx);
+            }
+        }
+        if self.live {
+            return self.live_reply(prompt, rx, crate::live::wants_eyes(prompt));
         }
         let system = router_system();
         let tx = self.events.clone();
@@ -267,6 +305,74 @@ impl Worker {
             ));
         };
         self.finish(tool, via, Some(stats), prompt, rx)
+    }
+
+    fn live_reply(
+        &mut self,
+        prompt: &str,
+        rx: &Receiver<Request>,
+        eyes: bool,
+    ) -> Result<(), AssistantError> {
+        if !self.network.load(Ordering::SeqCst) {
+            return Err(AssistantError::Network(
+                "Live mode needs the assistant network toggle.".into(),
+            ));
+        }
+        let key = crate::live::load_key().ok_or_else(|| {
+            AssistantError::Action(
+                "No live key yet. Say “live key …” or set XAI_API_KEY, or put one line in %USERPROFILE%\\.config\\nexus-os\\xai.key. Do not commit it."
+                    .into(),
+            )
+        })?;
+        let mut user = prompt.to_string();
+        let mut image = None;
+        if eyes {
+            self.emit(AgentEvent::Phase(Phase::Reading, 0.0));
+            let seen = exec::glance();
+            match exec::capture_desktop() {
+                Ok((map, jpeg)) => {
+                    audit::log("live", "screen", "captured", true, "live");
+                    user = format!("{}\nFront window: {}.\n\n{prompt}", map.line(), seen.summary());
+                    image = Some(jpeg);
+                }
+                Err(e) => {
+                    user = format!(
+                        "Desktop capture failed ({}). Front window: {}.\n\n{prompt}",
+                        e,
+                        seen.summary()
+                    );
+                }
+            }
+        }
+        self.emit(AgentEvent::Phase(Phase::Answering, 0.0));
+        let tx = self.events.clone();
+        let mut held = String::new();
+        let mut prose = false;
+        let text = crate::live::stream_reply(&key, &user, image.as_deref(), |delta| {
+            if prose {
+                let _ = tx.send(AgentEvent::Token(delta.to_string()));
+                return;
+            }
+            held.push_str(delta);
+            let trimmed = held.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with("```") {
+                return;
+            }
+            prose = true;
+            let _ = tx.send(AgentEvent::Token(held.clone()));
+        })?;
+        if let Some(tool) = crate::live::live_tool(&text) {
+            return self.finish(tool, Via::Live, None, prompt, rx);
+        }
+        audit::log("live", "grok", "streamed", true, "live");
+        self.emit(AgentEvent::Done {
+            message: text,
+            effects: vec![],
+            sources: vec![],
+            stats: None,
+            via: Via::Live,
+        });
+        Ok(())
     }
 
     fn finish(
@@ -295,6 +401,10 @@ impl Worker {
                 match rx.recv_timeout(Duration::from_secs(60)) {
                     Ok(Request::Confirm(yes)) => break yes,
                     Ok(Request::Warm) => continue,
+                    Ok(Request::SetLive(on)) => {
+                        self.live = on;
+                        continue;
+                    }
                     Ok(Request::Ask(_)) => break false,
                     Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
                         break false

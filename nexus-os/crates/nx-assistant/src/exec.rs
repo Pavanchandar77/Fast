@@ -22,6 +22,8 @@ pub enum Effect {
     Stopwatch(bool),
     Reminder { minutes: u32, text: String },
     Screenshot(PathBuf),
+    /// Text copied to the clipboard. The island also shows it.
+    Copied(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -216,6 +218,224 @@ pub fn screenshots_dir() -> PathBuf {
     home().join("Pictures").join("Screenshots")
 }
 
+/// Drop PowerShell error frames and keep the OCR body short enough for the pill.
+pub fn normalize_ocr(raw: &str) -> String {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("At line:")
+            || trimmed.starts_with("+ ")
+            || trimmed.starts_with("CategoryInfo")
+        {
+            continue;
+        }
+        lines.push(trimmed);
+    }
+    lines.join("\n").chars().take(4000).collect()
+}
+
+/// Screenshot, then Windows OCR. The image is deleted. Nothing is uploaded.
+pub fn read_screen_text() -> Result<String, AssistantError> {
+    #[cfg(not(windows))]
+    {
+        Err(AssistantError::Action(
+            "Screen reading runs on Windows.".into(),
+        ))
+    }
+    #[cfg(windows)]
+    {
+        let dir = std::env::temp_dir().join("nexus-os");
+        std::fs::create_dir_all(&dir).map_err(|e| AssistantError::Action(e.to_string()))?;
+        let file = dir.join(format!("read-{}.png", unix_secs()));
+        platform::screenshot(&file)?;
+        let text = ocr_file(&file);
+        let _ = std::fs::remove_file(&file);
+        let text = text?;
+        if text.trim().is_empty() {
+            return Err(AssistantError::Action("No text on the screen.".into()));
+        }
+        Ok(text)
+    }
+}
+
+#[cfg(windows)]
+const OCR_PS1: &str = r#"
+param([Parameter(Mandatory = $true)][string]$Image)
+$ErrorActionPreference = 'Stop'
+if (-not (Test-Path -LiteralPath $Image)) { throw 'no image' }
+Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Storage.FileAccessMode, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapPixelFormat, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapAlphaMode, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrResult, Windows.Media.Ocr, ContentType = WindowsRuntime]
+$null = [Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime]
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+function AwaitOp($op, $type) {
+    $task = $asTask.MakeGenericMethod($type).Invoke($null, @($op))
+    if (-not $task.Wait(12000)) { throw 'ocr timed out' }
+    if ($task.IsFaulted) { throw $task.Exception.GetBaseException().Message }
+    $task.Result
+}
+$file = AwaitOp ([Windows.Storage.StorageFile]::GetFileFromPathAsync($Image)) ([Windows.Storage.StorageFile])
+$stream = AwaitOp ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$decoder = AwaitOp ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bitmap = AwaitOp ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$bgra = [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8
+$alpha = [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied
+if ($bitmap.BitmapPixelFormat -ne $bgra -or $bitmap.BitmapAlphaMode -ne $alpha) {
+    $bitmap = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert($bitmap, $bgra, $alpha)
+}
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if (-not $engine) {
+    $lang = New-Object Windows.Globalization.Language 'en-US'
+    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+}
+if (-not $engine) { throw 'ocr unavailable' }
+$result = AwaitOp ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+if ($null -eq $result -or $null -eq $result.Text) { '' } else { $result.Text }
+"#;
+
+#[cfg(windows)]
+fn ocr_file(image: &Path) -> Result<String, AssistantError> {
+    let script_path = std::env::temp_dir().join("nexus-os-ocr.ps1");
+    std::fs::write(&script_path, OCR_PS1).map_err(|e| AssistantError::Action(e.to_string()))?;
+    let image = image.to_string_lossy().to_string();
+    let script = script_path.to_string_lossy().to_string();
+    let out = command_output_timeout(
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script,
+            "-Image",
+            &image,
+        ],
+        std::time::Duration::from_secs(20),
+    )?;
+    Ok(normalize_ocr(&out))
+}
+
+#[cfg(windows)]
+fn command_output_timeout(
+    cmd: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<String, AssistantError> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut command = Command::new(cmd);
+    command.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| AssistantError::Action(format!("{cmd}: {e}")))?;
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AssistantError::Action(format!(
+                    "{cmd} timed out after {}s",
+                    timeout.as_secs()
+                )));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(40)),
+            Err(e) => return Err(AssistantError::Action(format!("{cmd}: {e}"))),
+        }
+    };
+    let mut stdout = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut stdout);
+    }
+    if status.success() {
+        Ok(stdout)
+    } else {
+        let mut err = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            let _ = pipe.read_to_string(&mut err);
+        }
+        let err: String = err.chars().take(180).collect();
+        Err(AssistantError::Action(format!("{cmd} failed: {err}")))
+    }
+}
+
+/// What the agent can see without a vision model: the front window and the cursor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Glance {
+    pub title: String,
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub cursor_x: i32,
+    pub cursor_y: i32,
+}
+
+impl Glance {
+    pub fn summary(&self) -> String {
+        if self.title.is_empty() {
+            format!("cursor {},{}", self.cursor_x, self.cursor_y)
+        } else {
+            format!(
+                "{} · {}×{} at {},{} · cursor {},{}",
+                self.title, self.width, self.height, self.left, self.top, self.cursor_x, self.cursor_y
+            )
+        }
+    }
+}
+
+/// Read the front window and the cursor. This is the agent's eyes.
+pub fn glance() -> Glance {
+    platform::glance()
+}
+
+/// Scaled JPEG of the whole desktop, plus the map back to screen pixels.
+/// The bytes are base64, ready for the live request. Nothing is written to disk.
+pub fn capture_desktop() -> Result<(crate::live::ScreenMap, String), AssistantError> {
+    platform::capture_desktop()
+}
+
+fn command_output(cmd: &str, args: &[&str]) -> Result<String, AssistantError> {
+    let mut c = Command::new(cmd);
+    c.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    let out = c
+        .output()
+        .map_err(|e| AssistantError::Action(format!("{cmd}: {e}")))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err: String = err.chars().take(180).collect();
+        Err(AssistantError::Action(format!("{cmd} failed: {err}")))
+    }
+}
+
+/// Move the real pointer and left-click. The caller must already have confirmed.
+pub fn click_at(x: i32, y: i32) -> Result<(), AssistantError> {
+    platform::click_at(x, y)
+}
+
 /// Execute a validated, already-confirmed tool. Network tools and `reply`
 /// are handled by the agent, not here.
 pub fn execute(tool: &Tool) -> Result<Outcome, AssistantError> {
@@ -331,6 +551,11 @@ pub fn execute(tool: &Tool) -> Result<Outcome, AssistantError> {
             platform::window_op(*op)?;
             Ok(Outcome::new(format!("Window {op:?}"), vec![]))
         }
+        Tool::Look {} => Ok(Outcome::new(glance().summary(), vec![])),
+        Tool::Click { x, y } => {
+            click_at(*x, *y)?;
+            Ok(Outcome::new(format!("Clicked {x},{y}"), vec![]))
+        }
         Tool::Screenshot {} => {
             let dir = screenshots_dir();
             std::fs::create_dir_all(&dir).map_err(|e| AssistantError::Action(e.to_string()))?;
@@ -340,6 +565,11 @@ pub fn execute(tool: &Tool) -> Result<Outcome, AssistantError> {
                 format!("Saved {}", pretty(&file)),
                 vec![Effect::Screenshot(file)],
             ))
+        }
+        Tool::ReadScreen {} => {
+            let text = read_screen_text()?;
+            let shown = crate::tools::truncate(&text, 900);
+            Ok(Outcome::new(shown, vec![Effect::Copied(text)]))
         }
         Tool::LockScreen {} => {
             platform::lock()?;
@@ -439,6 +669,19 @@ mod platform {
             "ConsentStore is Windows-only".into(),
         ))
     }
+    pub fn glance() -> Glance {
+        Glance::default()
+    }
+    pub fn click_at(_x: i32, _y: i32) -> Result<(), AssistantError> {
+        Err(AssistantError::Action(
+            "click is available on the Windows build".into(),
+        ))
+    }
+    pub fn capture_desktop() -> Result<(crate::live::ScreenMap, String), AssistantError> {
+        Err(AssistantError::Action(
+            "screen capture is available on the Windows build".into(),
+        ))
+    }
     pub fn type_text(text: &str) -> Result<(), AssistantError> {
         run("xdotool", &["type", "--delay", "8", "--", text])
     }
@@ -483,13 +726,15 @@ mod platform {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE, VIRTUAL_KEY,
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
+        MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId,
-        IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, GW_HWNDNEXT,
-        SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
+        GetCursorPos, GetForegroundWindow, GetWindow, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SetCursorPos,
+        SetForegroundWindow, SetWindowPos, ShowWindow, GW_HWNDNEXT, SWP_NOZORDER, SW_MAXIMIZE,
+        SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
     };
 
     fn ps(script: &str) -> Result<(), AssistantError> {
@@ -861,6 +1106,71 @@ Await ($r.SetStateAsync('{state}')) ([Windows.Devices.Radios.RadioAccessStatus])
         }
     }
 
+    pub fn glance() -> Glance {
+        unsafe {
+            let mut pt = windows::Win32::Foundation::POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let (title, left, top, width, height) = if let Some(h) = target_window() {
+                let mut rect = RECT::default();
+                let _ = GetWindowRect(h, &mut rect);
+                let n = GetWindowTextLengthW(h).max(0) as usize;
+                let mut buf = vec![0u16; n + 1];
+                let copied = GetWindowTextW(h, &mut buf);
+                let title = String::from_utf16_lossy(&buf[..copied as usize]);
+                (
+                    title,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                )
+            } else {
+                (String::new(), 0, 0, 0, 0)
+            };
+            Glance {
+                title,
+                left,
+                top,
+                width,
+                height,
+                cursor_x: pt.x,
+                cursor_y: pt.y,
+            }
+        }
+    }
+
+    fn mouse_input(flags: MOUSE_EVENT_FLAGS) -> INPUT {
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    pub fn click_at(x: i32, y: i32) -> Result<(), AssistantError> {
+        unsafe {
+            SetCursorPos(x, y).map_err(|e| AssistantError::Action(e.to_string()))?;
+            let inputs = [
+                mouse_input(MOUSEEVENTF_LEFTDOWN),
+                mouse_input(MOUSEEVENTF_LEFTUP),
+            ];
+            let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            if sent == 2 {
+                Ok(())
+            } else {
+                Err(AssistantError::Action("click was blocked".into()))
+            }
+        }
+    }
+
     pub fn type_text(text: &str) -> Result<(), AssistantError> {
         focus_target();
         let mut inputs = Vec::new();
@@ -941,6 +1251,42 @@ Await ($r.SetStateAsync('{state}')) ([Windows.Devices.Radios.RadioAccessStatus])
         ps(&format!(
             "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; $bmp=New-Object System.Drawing.Bitmap $b.Width,$b.Height; $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left,$b.Top,0,0,$bmp.Size); $bmp.Save('{f}',[System.Drawing.Imaging.ImageFormat]::Png)"
         ))
+    }
+    pub fn capture_desktop() -> Result<(crate::live::ScreenMap, String), AssistantError> {
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+$b=[System.Windows.Forms.SystemInformation]::VirtualScreen
+if($b.Width -lt 1 -or $b.Height -lt 1){ throw 'no screen' }
+$max=960
+$long=[Math]::Max($b.Width,$b.Height)
+$scale=1.0
+if($long -gt $max){ $scale=$long/$max }
+$iw=[Math]::Max(1,[int]($b.Width/$scale))
+$ih=[Math]::Max(1,[int]($b.Height/$scale))
+$src=New-Object System.Drawing.Bitmap $b.Width,$b.Height
+$g=[System.Drawing.Graphics]::FromImage($src)
+$g.CopyFromScreen($b.Left,$b.Top,0,0,$src.Size)
+$bmp=New-Object System.Drawing.Bitmap $iw,$ih
+$g2=[System.Drawing.Graphics]::FromImage($bmp)
+$g2.InterpolationMode=[System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+$g2.DrawImage($src,0,0,$iw,$ih)
+$ms=New-Object System.IO.MemoryStream
+$bmp.Save($ms,[System.Drawing.Imaging.ImageFormat]::Jpeg)
+Write-Output ("META {0} {1} {2} {3} {4} {5}" -f $b.Left,$b.Top,$b.Width,$b.Height,$iw,$ih)
+[Convert]::ToBase64String($ms.ToArray())
+"#;
+        let out = super::command_output(
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ],
+        )?;
+        crate::live::parse_capture_output(&out).map_err(AssistantError::Action)
     }
     pub fn lock() -> Result<(), AssistantError> {
         unsafe {
@@ -1039,6 +1385,13 @@ mod tests {
         assert_eq!(parse_chord("f5"), Some(vec![0x74]));
         assert_eq!(parse_chord("ctrl+banana"), None);
         assert_eq!(parse_chord(""), None);
+    }
+
+    #[test]
+    fn ocr_text_drops_noise_and_stays_short() {
+        let raw = "Hello\n\nAt line:1 char:1\n+ boom\nCategoryInfo: oops\nWorld\n";
+        assert_eq!(normalize_ocr(raw), "Hello\nWorld");
+        assert_eq!(normalize_ocr(&"x".repeat(5000)).chars().count(), 4000);
     }
 
     #[test]

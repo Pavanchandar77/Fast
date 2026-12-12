@@ -203,7 +203,7 @@ mod imp {
         let config_arc = Arc::new(RwLock::new(initial_config));
         // The shell is selected once at startup: switching it live would mean
         // tearing down one shell's windows while the other is still drawing.
-        let shell_mode = match shell_mode_arg(std::env::args()) {
+        let requested = match shell_mode_arg(std::env::args()) {
             Some(mode) => {
                 info!("--shell={} overrides the configured shell", mode.as_str());
                 config_arc.write().shell.mode = mode;
@@ -211,6 +211,14 @@ mod imp {
             }
             None => config_arc.read().shell.mode,
         };
+        let shell_mode = requested.drawn();
+        if requested != shell_mode {
+            info!(
+                "shell mode {} is retired; Nexus draws the dock, search, overview, files, privacy, and motion",
+                requested.as_str()
+            );
+            config_arc.write().shell.mode = shell_mode;
+        }
         info!("shell mode: {}", shell_mode.as_str());
         let fail_safe = os_config::parse_or_default(&config_arc.read().general.fail_safe_hotkey);
 

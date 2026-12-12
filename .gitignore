@@ -26,3 +26,9 @@ Thumbs.db
 
 # Windows installer output
 nexus-os/dist/
+
+# API keys. Never commit these. Each person adds their own.
+nexus-os/config/xai.key
+nexus-os/config/live.key
+**/.env
+.env

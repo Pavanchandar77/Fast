@@ -6,11 +6,13 @@ pub mod capture;
 pub mod catalog;
 pub mod clip_history;
 pub mod clock;
+pub mod desk;
 pub mod dock;
 pub mod dock_autohide;
 pub mod dock_popup;
 pub mod error;
 pub mod expose;
+pub mod face;
 pub mod gpui_views;
 pub mod guard;
 pub mod host;
@@ -21,6 +23,7 @@ pub mod island_view;
 pub mod live;
 pub mod menu_bar;
 pub mod motion_overlay;
+pub mod privacy_act;
 pub mod scheduler;
 pub mod sensors;
 pub mod spotlight;
@@ -45,9 +48,10 @@ pub use host::{
     apply_backdrop, dwm_flush, register_thumbnail, unregister_thumbnail, update_thumbnail,
     LiveThumbnailManager,
 };
+pub use face::{FaceProbe, FaceReel, FaceScenario, FaceSkip, PresenceGate};
 pub use island::{
     BatteryAlert, IslandModel, IslandShape, COLLAPSED_HEIGHT, EXPANDED_HEIGHT, ISLAND_WIDTH,
-    PEEK_HEIGHT, SLIT_HEIGHT,
+    NOTCH_WIDTH, PEEK_HEIGHT, PILL_HEIGHT, SLIT_HEIGHT,
 };
 pub use island_view::{eyes_element, IslandHooks, IslandView};
 pub use live::{HudKind, LiveKind, LiveState};

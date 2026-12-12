@@ -2,8 +2,8 @@
 //! stacked live activities, now playing with synced lyrics, glances, controls,
 //! a drag-and-drop shelf and a clipboard peek.
 //!
-//! Shapes: resting pill (or a thin slit while a fullscreen app is in front),
-//! short peeks for notifications/pop-ups that retract on their own, and the
+//! Shapes: a small notch on the top edge most of the time, a short pill for a
+//! face moment, the agent, or now playing, peeks for notifications, and the
 //! click-opened control center. Hover only highlights.
 
 use std::cell::Cell;
@@ -26,7 +26,8 @@ use nx_ui::gpui_theme::{mono_font_family, sf_font_family};
 use nx_ui::theme::Theme;
 use nx_ui::{glyph_icon, GlyphIcon};
 
-use crate::island::{BatteryAlert, IslandModel, IslandShape, ISLAND_WIDTH};
+use crate::face::{self, face_glyph, FaceReel, FaceScenario};
+use crate::island::{BatteryAlert, IslandModel, IslandShape, ISLAND_WIDTH, NOTCH_WIDTH};
 use crate::live::{fmt_clock, fmt_rate, HudKind, LiveKind, LiveState, Spring1};
 use crate::sensors::{self, MediaCmd, NowPlaying, SensorEvent, SlowEvent};
 
@@ -72,12 +73,13 @@ fn black() -> Hsla {
 }
 
 /// Width of the visible island body for each shape.
-fn body_width(shape: IslandShape, has_activity: bool) -> f32 {
+fn body_width(shape: IslandShape, has_activity: bool, face: bool) -> f32 {
     match shape {
-        IslandShape::Slit => 200.0,
-        IslandShape::Pill if has_activity => 360.0,
-        IslandShape::Pill => 300.0,
-        IslandShape::Peek => 460.0,
+        IslandShape::Slit => NOTCH_WIDTH,
+        IslandShape::Pill if face => 124.0,
+        IslandShape::Pill if has_activity => 188.0,
+        IslandShape::Pill => 148.0,
+        IslandShape::Peek => 210.0,
         IslandShape::Expanded => 664.0,
     }
 }
@@ -85,8 +87,8 @@ fn body_width(shape: IslandShape, has_activity: bool) -> f32 {
 fn body_height(shape: IslandShape) -> f32 {
     match shape {
         IslandShape::Slit => 6.0,
-        IslandShape::Pill => 40.0,
-        IslandShape::Peek => 72.0,
+        IslandShape::Pill => 22.0,
+        IslandShape::Peek => 28.0,
         IslandShape::Expanded => 40.0,
     }
 }
@@ -148,12 +150,34 @@ pub struct IslandView {
     /// A host brightness reading arrived (later changes show the HUD).
     host_brightness_seen: bool,
     charge_step: i64,
+    /// Bucket for the agent orbit so the pill keeps redrawing while it runs.
+    agent_pulse: i64,
+    /// Last thing the agent saw: front window, size, cursor.
+    seeing: String,
+    /// Face ID moment playing on the notch.
+    face: FaceReel,
+    /// Last placed window size, so the notch is not moved every frame.
+    window_w: f32,
+    face_bucket: i64,
+    /// Grok live mode. The key is not stored in this view.
+    grok_live: bool,
+    /// Last privacy dry-run. APPLY stays off until this says there is work.
+    shield_note: String,
+    shield_can_apply: bool,
+    shield_busy: bool,
+    /// Advanced is armed. The next APPLY is the write.
+    shield_armed: bool,
+    shield_depth: crate::privacy_act::ShieldDepth,
+    note_lines: Vec<String>,
+    downloads: Vec<PathBuf>,
+    /// Camera check started at launch. The result is a scenario, never a match.
+    face_probe: Option<std::sync::mpsc::Receiver<FaceScenario>>,
 }
 
 impl IslandView {
     pub fn new(model: IslandModel, cx: &mut Context<Self>) -> Self {
         let shape = model.shape(0.0);
-        let w = body_width(shape, false);
+        let w = body_width(shape, false, false);
         let h = body_height(shape);
         Self {
             model,
@@ -194,6 +218,20 @@ impl IslandView {
             battery_override: None,
             host_brightness_seen: false,
             charge_step: 0,
+            agent_pulse: 0,
+            seeing: String::new(),
+            face: FaceReel::default(),
+            window_w: w,
+            face_bucket: 0,
+            grok_live: nx_assistant::live::key_is_set(),
+            shield_note: "Dry-run first. SHIELD is telemetry. CHOSEN is stricter. ADV hides Widgets and stops OneDrive sync. Files stay.".into(),
+            shield_can_apply: false,
+            shield_busy: false,
+            shield_armed: false,
+            shield_depth: crate::privacy_act::ShieldDepth::Minimal,
+            note_lines: Vec::new(),
+            downloads: Vec::new(),
+            face_probe: None,
         }
     }
 
@@ -231,10 +269,30 @@ impl IslandView {
         if prompt.is_empty() {
             return;
         }
+        if let Some(body) = crate::desk::note_body(&prompt) {
+            let saved = crate::desk::add_note(body);
+            self.note_lines = crate::desk::recent_notes(3);
+            self.ai = AssistantUi {
+                asked: "Saving note".into(),
+                reply: if saved.is_ok() {
+                    "Note saved on this PC.".into()
+                } else {
+                    String::new()
+                },
+                error: saved.err(),
+                ..Default::default()
+            };
+            return;
+        }
         let a = self.assistant();
         a.ask(prompt.clone());
+        let asked = if nx_assistant::live::key_command(&prompt).is_some() {
+            "Saving live key".into()
+        } else {
+            prompt
+        };
         self.ai = AssistantUi {
-            asked: prompt,
+            asked,
             busy: true,
             phase: Some(Phase::Thinking),
             ..Default::default()
@@ -248,6 +306,7 @@ impl IslandView {
             // No warm-up. The worker stays idle until a question needs it,
             // and the model is released again after that answer.
             let a = Assistant::spawn(self.network.load(Ordering::SeqCst));
+            a.set_live(self.grok_live);
             self.assistant = Some(a);
         }
         self.assistant.as_ref().expect("assistant")
@@ -347,6 +406,9 @@ impl IslandView {
             }
             Effect::Screenshot(path) => {
                 self.notify_live(LiveKind::Screenshot { path }, Some(6.0), 5.0);
+            }
+            Effect::Copied(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
         }
     }
@@ -493,6 +555,10 @@ impl IslandView {
             self.media_rx = Some(sensors::spawn_media(self.network.clone()));
             self.detector = Some(SensitivePatternDetector::new());
         }
+        let seen = nx_assistant::exec::glance().summary();
+        if seen != self.seeing {
+            self.seeing = seen;
+        }
         self.drain_sensors();
         let slow: Vec<SlowEvent> = self
             .slow_rx
@@ -521,6 +587,8 @@ impl IslandView {
                 self.clip.truncate(4);
             }
         }
+        self.note_lines = crate::desk::recent_notes(3);
+        self.downloads = crate::desk::recent_downloads(3);
         self.live.tick(now);
     }
 
@@ -777,6 +845,32 @@ impl IslandView {
                 changed = true;
             }
         }
+        let pulse = (now * if self.ai.busy { 8.0 } else { 2.5 }) as i64;
+        if pulse != self.agent_pulse {
+            self.agent_pulse = pulse;
+            changed = true;
+        }
+        self.face.tick(now);
+        self.greet_face(now);
+        if let Some(scenario) = self
+            .face_probe
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            self.face_probe = None;
+            if self.face.scenario() == FaceScenario::Idle {
+                self.face.play(now, scenario);
+            } else {
+                self.face.enqueue(scenario);
+            }
+        }
+        if self.face.showing(now) {
+            let bucket = (now * 30.0) as i64;
+            if bucket != self.face_bucket {
+                self.face_bucket = bucket;
+                changed = true;
+            }
+        }
 
         let cursor = if self.model.hovered {
             let m = window.mouse_position();
@@ -791,6 +885,14 @@ impl IslandView {
         };
         self.eyes.update(now as f32, cursor);
 
+        let face_open = self.face.showing(now);
+        let quiet = !self.model.expanded
+            && self.ai.confirm.is_none()
+            && !self.ai.busy
+            && face::typing();
+        self.model.awake = face_open
+            || self.ai.busy
+            || (!quiet && (self.now_playing.is_some() || self.live.top().is_some()));
         let shape = self.model.shape(now);
         let has_activity = self.live.top().is_some() || self.now_playing.is_some();
         if shape != self.shape {
@@ -801,7 +903,7 @@ impl IslandView {
                 window.focus(&self.focus);
             }
         }
-        self.width.target = body_width(shape, has_activity);
+        self.width.target = body_width(shape, has_activity, face_open);
         self.height.target = body_height(shape);
         let dt = if self.last_spring_t > 0.0 {
             ((now - self.last_spring_t) as f32).clamp(1.0 / 240.0, 1.0 / 30.0)
@@ -814,15 +916,60 @@ impl IslandView {
         let springs = !(self.width.settled() && self.height.settled());
 
         // Grow the window first, shrink it after the spring settles.
-        let want = shape.window_height();
-        if want > self.window_h || (!springs && want < self.window_h) {
-            self.window_h = want;
-            window.resize(size(px(ISLAND_WIDTH), px(want)));
+        // The resting window is the notch itself, centered on the top edge,
+        // so the transparent frame does not cover the menu bar.
+        let want_h = shape.window_height();
+        let want_w = if shape == IslandShape::Expanded {
+            ISLAND_WIDTH
+        } else {
+            self.width.target
+        };
+        let grow = want_w > self.window_w + 0.5 || want_h > self.window_h + 0.5;
+        let shrink = !springs && (want_w + 0.5 < self.window_w || want_h + 0.5 < self.window_h);
+        if grow || shrink {
+            self.window_w = want_w;
+            self.window_h = want_h;
+            place_notch(window, &*cx, want_w, want_h);
         }
         let ticking = self.live.has_timer()
             || self.ai.busy
             || self.now_playing.as_ref().is_some_and(|n| n.playing);
         springs || self.eyes.animating() || changed || ticking
+    }
+
+    /// One short Face ID sequence after launch. Scanning, then the enroll
+    /// mark, because Nexus has no face enrolled yet. A remote session shows
+    /// the skip mark instead and does not pretend to look.
+    fn greet_face(&mut self, now: f64) {
+        if self.face.greeted || now < 0.45 {
+            return;
+        }
+        self.face.greeted = true;
+        if self.face.scenario() != FaceScenario::Idle {
+            return;
+        }
+        if face::remote_session() {
+            self.face.play(now, FaceScenario::RemoteSkip);
+            return;
+        }
+        self.face.play(now, FaceScenario::Scanning);
+        let (tx, rx) = std::sync::mpsc::channel();
+        if std::thread::Builder::new()
+            .name("nexus-face".into())
+            .spawn(move || {
+                let scenario = face::followup_for_camera(face::camera_attached());
+                let _ = tx.send(scenario);
+            })
+            .is_ok()
+        {
+            self.face_probe = Some(rx);
+        }
+    }
+
+    /// Play one face scenario on the notch. The pill opens for its hold, then
+    /// the notch returns.
+    pub fn show_face(&mut self, scenario: FaceScenario) {
+        self.face.play(self.now(), scenario);
     }
 
     fn ensure_running(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1044,6 +1191,14 @@ fn icon_toggle(id: &'static str, icon: GlyphIcon, on: bool) -> gpui::Stateful<gp
         .child(glyph_icon(icon, if on { black() } else { ink(0.85) }, 22.0))
 }
 
+fn call_heading(app: &str) -> String {
+    if app.to_ascii_lowercase().contains("discord") {
+        "DISCORD CALL".into()
+    } else {
+        app.to_uppercase()
+    }
+}
+
 fn chip(
     id: &'static str,
     text: impl Into<gpui::SharedString>,
@@ -1090,7 +1245,7 @@ impl IslandView {
                     t - 2.0,
                     1.0,
                 ))
-                .child(label(app.to_uppercase(), t, 0.85))
+                .child(label(call_heading(app), t, 0.85))
                 .child(mono(fmt_clock(now - since), t - 1.0, 0.6)),
             LiveKind::Hud { what, level, muted } => row
                 .child(label(
@@ -1303,19 +1458,111 @@ impl IslandView {
         )
     }
 
+    /// The agent lives on the pill: a dot that breathes, and a brighter one that orbits while it is busy.
+    fn agent_orb(&self) -> gpui::Div {
+        let t = self.now() as f32;
+        let speed = if self.ai.busy { 7.0 } else { 2.2 };
+        let breathe = 0.45 + 0.55 * (t * speed).sin().abs();
+        let travel = ((t * speed) % 1.0) * 8.0;
+        div()
+            .relative()
+            .w(px(12.0))
+            .h(px(12.0))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(3.5))
+                    .left(px(3.5))
+                    .size(px(5.0))
+                    .rounded_full()
+                    .bg(ink(breathe)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(1.0))
+                    .left(px(travel))
+                    .size(px(3.0))
+                    .rounded_full()
+                    .bg(ink(if self.ai.busy { 1.0 } else { 0.7 })),
+            )
+    }
+
+    fn render_notch(&self) -> gpui::Div {
+        let level = match self.model.battery_pct {
+            Some(p) => battery_fill_level(p, self.model.charging, self.charge_step),
+            None => 1.0,
+        };
+        let glow = if self.model.charging {
+            0.55 + 0.45 * (self.now() as f32 * 3.0).sin().abs()
+        } else {
+            0.82
+        };
+        let w = ((NOTCH_WIDTH - 22.0) * level).max(4.0);
+        let mut row = div()
+            .size_full()
+            .flex()
+            .flex_row()
+            .items_end()
+            .justify_center()
+            .gap(px(3.0))
+            .child(
+                div()
+                    .mb(px(1.5))
+                    .h(px(2.0))
+                    .w(px(w))
+                    .rounded_full()
+                    .bg(ink(glow)),
+            );
+        if self.grok_live {
+            row = row.child(
+                div()
+                    .mb(px(1.0))
+                    .size(px(3.0))
+                    .rounded_full()
+                    .bg(ink(1.0)),
+            );
+        }
+        row
+    }
+
+    fn live_caption(&self) -> String {
+        let src = if self.ai.reply.is_empty() {
+            "LIVE"
+        } else {
+            &self.ai.reply
+        };
+        src.chars().filter(|c| *c != '\n').take(36).collect()
+    }
+
     fn render_pill(&self, peek: bool) -> gpui::Div {
-        let frame = self.eyes.frame(self.now() as f32);
+        if self.face.showing(self.now()) {
+            let scenario = self.face.scenario();
+            let phase = self.face.phase(self.now());
+            return div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .size_full()
+                .px(px(8.0))
+                .child(face_glyph(scenario, phase))
+                .child(self.battery_element(0.72));
+        }
         let top = self.live.shown(self.now()).map(|l| l.kind.clone());
         let center: gpui::Div = match (&top, &self.now_playing) {
             (Some(k), _) => self.activity_compact(k, peek),
             (None, Some(np)) => div()
                 .flex()
                 .flex_row()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .items_center()
-                .child(label(if np.playing { "♪" } else { "Ⅱ" }, 12.0, 1.0))
-                .child(label(np.title.to_uppercase(), 11.0, 0.9)),
-            (None, None) => mono(self.model.clock_label(), 12.0, 1.0),
+                .child(label(if np.playing { "♪" } else { "Ⅱ" }, 10.0, 1.0))
+                .child(label(np.title.to_uppercase(), 10.0, 0.9)),
+            (None, None) if self.grok_live && self.ai.busy => {
+                label(self.live_caption().to_uppercase(), 10.0, 1.0)
+            }
+            (None, None) => mono(self.model.clock_label(), 11.0, 1.0),
         };
         div()
             .flex()
@@ -1323,18 +1570,212 @@ impl IslandView {
             .items_center()
             .justify_between()
             .size_full()
-            .px(px(14.0))
-            .child(eyes_element(frame, if peek { 20.0 } else { 14.0 }))
+            .px(px(8.0))
+            .child(self.agent_orb())
             .child(center)
+            .child(self.battery_element(if peek { 0.9 } else { 0.8 }))
+    }
+
+    fn start_shield(&mut self, depth: crate::privacy_act::ShieldDepth, cx: &mut Context<Self>) {
+        if self.shield_busy {
+            return;
+        }
+        self.shield_busy = true;
+        self.shield_can_apply = false;
+        self.shield_armed = false;
+        self.shield_depth = depth;
+        self.shield_note = format!("Checking {}…", depth.label());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::privacy_act::preview(depth) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.shield_busy = false;
+                this.shield_depth = depth;
+                match result {
+                    Ok(preview) => {
+                        this.shield_can_apply = preview.changes > 0;
+                        this.shield_note = preview.summary;
+                    }
+                    Err(err) => {
+                        this.shield_can_apply = false;
+                        this.shield_note = err;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_apply(&mut self, cx: &mut Context<Self>) {
+        if self.shield_busy || !self.shield_can_apply {
+            return;
+        }
+        let depth = self.shield_depth;
+        if crate::privacy_act::needs_second_confirm(depth) && !self.shield_armed {
+            self.shield_armed = true;
+            self.shield_note = "Tap CONFIRM to write. Widgets button hides. OneDrive stops syncing. Files stay. No apps are removed.".into();
+            cx.notify();
+            return;
+        }
+        self.shield_armed = false;
+        self.shield_busy = true;
+        self.shield_can_apply = false;
+        self.shield_note = format!("Applying {}…", depth.label());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::privacy_act::apply(depth) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.shield_busy = false;
+                this.shield_can_apply = false;
+                this.shield_note = match result {
+                    Ok(text) => text,
+                    Err(err) => err,
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_read(&mut self, cx: &mut Context<Self>) {
+        if self.ai.busy {
+            self.ai.error = Some("Still working.".into());
+            cx.notify();
+            return;
+        }
+        self.ai.busy = true;
+        self.ai.asked = "Reading the screen".into();
+        self.ai.prompt.clear();
+        self.ai.reply.clear();
+        self.ai.error = None;
+        self.ai.phase = None;
+        self.ai.confirm = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { nx_assistant::exec::execute(&Tool::ReadScreen {}) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.ai.busy = false;
+                match result {
+                    Ok(outcome) => {
+                        this.ai.reply = outcome.message;
+                        for effect in outcome.effects {
+                            this.apply_effect(effect, cx);
+                        }
+                    }
+                    Err(err) => this.ai.error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_face_look(&mut self, cx: &mut Context<Self>) {
+        if self.face_probe.is_some() {
+            return;
+        }
+        let now = self.now();
+        self.face.play(now, FaceScenario::Scanning);
+        let (tx, rx) = std::sync::mpsc::channel();
+        if std::thread::Builder::new()
+            .name("nexus-face".into())
+            .spawn(move || {
+                let scenario = face::presence_probe();
+                let _ = tx.send(scenario);
+            })
+            .is_ok()
+        {
+            self.face_probe = Some(rx);
+        }
+        cx.notify();
+    }
+
+    fn tools_row(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(self.privacy_dots())
-                    .child(self.battery_element(if peek { 1.15 } else { 1.0 })),
+                chip("read-screen", "READ", false)
+                    .w(px(92.0))
+                    .flex_none()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_read(cx);
+                    })),
             )
+            .child(
+                chip("face-look", "FACE", false)
+                    .w(px(92.0))
+                    .flex_none()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_face_look(cx);
+                    })),
+            )
+    }
+
+    fn shield_row(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let notes: Vec<String> = self.shield_note.lines().map(str::to_string).collect();
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                chip(
+                    "shield-preview",
+                    if self.shield_busy { "…" } else { "SHIELD" },
+                    false,
+                )
+                .w(px(92.0))
+                .flex_none()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.start_shield(crate::privacy_act::ShieldDepth::Minimal, cx);
+                })),
+            )
+            .child(
+                chip("shield-chosen", "CHOSEN", false)
+                    .w(px(92.0))
+                    .flex_none()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_shield(crate::privacy_act::ShieldDepth::Chosen, cx);
+                    })),
+            )
+            .child(
+                chip("shield-adv", "ADV", false)
+                    .w(px(72.0))
+                    .flex_none()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_shield(crate::privacy_act::ShieldDepth::Advanced, cx);
+                    })),
+            );
+        if self.shield_can_apply {
+            let apply_label = if self.shield_armed { "CONFIRM" } else { "APPLY" };
+            row = row.child(
+                chip("shield-apply", apply_label, true)
+                    .w(px(92.0))
+                    .flex_none()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_apply(cx);
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(row)
+            .children(notes.into_iter().map(|line| mono(line, 11.0, 0.7)))
     }
 
     fn render_expanded(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -1357,11 +1798,20 @@ impl IslandView {
         } else {
             " "
         };
-        let prompt_line = if ai.prompt.is_empty() {
+        let prompt_line = if !self.seeing.is_empty() && ai.prompt.is_empty() && !ai.busy {
+            let seen = if self.seeing.chars().count() > 72 {
+                format!("{}…", self.seeing.chars().take(72).collect::<String>())
+            } else {
+                self.seeing.clone()
+            };
+            format!("Seeing {seen}")
+        } else if ai.prompt.is_empty() {
             if ai.busy {
                 ai.asked.clone()
+            } else if self.grok_live {
+                format!("Ask Grok live…{caret}")
             } else {
-                format!("Ask Nexus…{caret}")
+                format!("Ask Nexus or note …{caret}")
             }
         } else {
             format!("{}{caret}", ai.prompt)
@@ -1398,6 +1848,39 @@ impl IslandView {
                     ),
             )
             .child(mono(self.model.clock_label(), 13.0, 0.8))
+            .child(
+                chip(
+                    "live-mode",
+                    if self.grok_live {
+                        "LIVE"
+                    } else if nx_assistant::live::key_is_set() {
+                        "LIVE OFF"
+                    } else {
+                        "ADD KEY"
+                    },
+                    self.grok_live,
+                )
+                .w(px(92.0))
+                .flex_none()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !nx_assistant::live::key_is_set() {
+                        this.ai.error = Some(
+                            "Add your own key. In the prompt: live key …   or one line in %USERPROFILE%\\.config\\nexus-os\\xai.key   or set XAI_API_KEY. Do not commit the key."
+                                .into(),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    this.grok_live = !this.grok_live;
+                    if this.grok_live {
+                        this.set_network(true);
+                    }
+                    if let Some(assistant) = &this.assistant {
+                        assistant.set_live(this.grok_live);
+                    }
+                    cx.notify();
+                })),
+            )
             .child(self.battery_element(1.1));
 
         let mut answer = div().flex().flex_col().gap(px(6.0));
@@ -1427,9 +1910,9 @@ impl IslandView {
                         .flex_row()
                         .items_center()
                         .gap(px(10.0))
-                        .child(label(format!("CONFIRM · {action}"), 12.0, 1.0))
+                        .child(label(format!("ALLOW · {action}"), 12.0, 1.0))
                         .child(
-                            chip("ai-yes", "CONFIRM", true)
+                            chip("ai-yes", "ALLOW", true)
                                 .w(px(110.0))
                                 .flex_none()
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1438,7 +1921,7 @@ impl IslandView {
                                 })),
                         )
                         .child(
-                            chip("ai-no", "CANCEL", false)
+                            chip("ai-no", "DENY", false)
                                 .w(px(100.0))
                                 .flex_none()
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1810,6 +2293,8 @@ impl IslandView {
             .child(glance)
             .child(sep())
             .child(toggles)
+            .child(self.tools_row(cx))
+            .child(self.shield_row(cx))
             .child(meters)
             .child(sys)
             .child(sep())
@@ -1820,9 +2305,71 @@ impl IslandView {
                     .gap(px(16.0))
                     .child(shelf)
                     .child(clip),
-            );
+            )
+            .child(self.desk_row(cx));
         let _ = theme;
         body
+    }
+
+    fn desk_row(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let notes = self.note_lines.clone();
+        let downloads = self.downloads.clone();
+        let note_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .flex_1()
+            .child(mono("NOTES", 10.0, 0.45))
+            .when(notes.is_empty(), |col| {
+                col.child(mono("Type note … and press enter", 10.5, 0.45))
+            })
+            .children(notes.into_iter().enumerate().map(|(i, text)| {
+                let copy = text.clone();
+                div()
+                    .id(("note", i))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(8.0))
+                    .hover(|style| style.bg(ink(0.12)))
+                    .child(mono(text, 10.5, 0.85))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                    }))
+            }));
+        let download_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .flex_1()
+            .child(mono("DOWNLOADS", 10.0, 0.45))
+            .when(downloads.is_empty(), |col| {
+                col.child(mono("Nothing recent", 10.5, 0.45))
+            })
+            .children(downloads.into_iter().enumerate().map(|(i, path)| {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let open = path.clone();
+                div()
+                    .id(("download", i))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(8.0))
+                    .hover(|style| style.bg(ink(0.12)))
+                    .child(mono(nx_assistant::tools::truncate(&name, 28), 10.5, 0.85))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.run_tool(Tool::OpenFile {
+                            path: open.to_string_lossy().to_string(),
+                        });
+                    }))
+            }));
+        div()
+            .flex()
+            .flex_row()
+            .gap(px(16.0))
+            .child(note_col)
+            .child(download_col)
     }
 
     fn lyrics_pos_snapshot(&self) -> f32 {
@@ -1944,6 +2491,25 @@ impl IslandView {
     }
 }
 
+fn place_notch(window: &mut Window, cx: &App, w: f32, h: f32) {
+    window.resize(size(px(w), px(h)));
+    #[cfg(windows)]
+    {
+        let Some(raw) = crate::capture::gpui_hwnd(window) else {
+            return;
+        };
+        let Some(display) = window.display(cx) else {
+            return;
+        };
+        let bounds = display.bounds();
+        let x = f32::from(bounds.origin.x) + (f32::from(bounds.size.width) - w).max(0.0) * 0.5;
+        let y = f32::from(bounds.origin.y);
+        crate::capture::place_top_center(raw, window.scale_factor(), x, y);
+    }
+    #[cfg(not(windows))]
+    let _ = cx;
+}
+
 fn fmt_minutes(m: i64) -> String {
     if m <= 0 {
         "NOW".into()
@@ -1969,7 +2535,7 @@ impl IslandView {
         let hovered = self.model.hovered;
 
         let inner: gpui::Div = match shape {
-            IslandShape::Slit => div(),
+            IslandShape::Slit => self.render_notch(),
             IslandShape::Pill => self.render_pill(false),
             IslandShape::Peek => self.render_pill(true),
             IslandShape::Expanded => self.render_expanded(cx),
@@ -1990,11 +2556,15 @@ impl IslandView {
             .when(!expanded, |d| d.h(px(h.max(4.0))))
             .rounded(px(radius))
             .when(shape == IslandShape::Slit, |d| d.rounded_t(px(0.0)))
-            .bg(Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.16,
-                a: 1.0,
+            .bg(if shape == IslandShape::Slit {
+                black()
+            } else {
+                Hsla {
+                    h: 0.0,
+                    s: 0.0,
+                    l: 0.12,
+                    a: 1.0,
+                }
             })
             .border_1()
             .border_color(ink(if hovered { 0.85 } else { 0.55 }))
@@ -2041,7 +2611,7 @@ impl IslandView {
             .flex_col()
             .items_center()
             .size_full()
-            .when(shape != IslandShape::Slit, |d| d.pt(px(8.0)))
+
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.model.hover(*hovered);
                 cx.notify();
@@ -2077,12 +2647,26 @@ mod tests {
     use gpui::TestAppContext;
 
     #[gpui::test]
-    fn island_view_starts_as_resting_pill(cx: &mut TestAppContext) {
+    fn island_view_starts_as_a_notch(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let entity = cx.new(|cx| IslandView::new(IslandModel::new(), cx));
             let view = entity.read(cx);
             assert!(!view.model.expanded);
-            assert_eq!(view.shape(), IslandShape::Pill);
+            assert_eq!(view.shape(), IslandShape::Slit);
+        });
+    }
+
+    #[gpui::test]
+    fn show_face_keeps_the_scenario_until_its_hold_ends(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let entity = cx.new(|cx| IslandView::new(IslandModel::new(), cx));
+            entity.update(cx, |view, _| {
+                view.show_face(FaceScenario::NotRecognized);
+                assert_eq!(view.face.scenario(), FaceScenario::NotRecognized);
+                assert!(view.face.showing(view.now()));
+                let pose = crate::face::pose(FaceScenario::NotRecognized, 0.25);
+                assert!(pose.ox.abs() > 0.4);
+            });
         });
     }
 
@@ -2114,6 +2698,13 @@ mod tests {
                 assert_eq!(v.model.shape(now + 10.0), IslandShape::Slit);
             });
         });
+    }
+
+    #[test]
+    fn discord_call_uses_its_own_heading() {
+        assert_eq!(call_heading("Discord"), "DISCORD CALL");
+        assert_eq!(call_heading("discord.exe"), "DISCORD CALL");
+        assert_eq!(call_heading("Zoom"), "ZOOM");
     }
 
     #[test]

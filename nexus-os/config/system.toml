@@ -3,16 +3,16 @@
 # ==============================================================================
 
 [general]
-name = "Nexus Subsidiary OS"
-version = "0.1.0"
+name = "Nexus"
+version = "0.4.0"
 log_level = "info"
 fail_safe_hotkey = "Ctrl+Alt+Shift+Esc"
 
 # ------------------------------------------------------------------------------
-# SHELL OWNERSHIP
-# "nexus": Nexus draws dock, Spotlight, Mission Control and window management.
-# "fluidwin": FluidWin draws its native shell; Nexus runs only the Dynamic
-# Island and Rust core. Start `nexus-os --shell=fluidwin` to override this.
+# SHELL
+# Nexus draws the dock, Spotlight, Mission Control, Files, privacy, motion,
+# and the island. One process. An old "fluidwin" value still loads, then runs
+# as Nexus. FluidWin.exe is not started.
 # ------------------------------------------------------------------------------
 [shell]
 mode = "nexus"
@@ -75,7 +75,7 @@ placeholder = "Search apps, files, kill processes, calculate..."
 # ------------------------------------------------------------------------------
 [governor]
 # Active RAM Reclamation
-ram_purge_enabled = true
+ram_purge_enabled = false
 ram_purge_delay_secs = 10
 trim_on_minimize = true
 trim_on_unfocused = true
@@ -116,12 +116,12 @@ boost_gpu_scheduling = true
 
 # Fast Perceived Window Close
 perceived_fast_close = true
-force_terminate_unresponsive_ms = 400
+force_terminate_unresponsive_ms = 5000
 
 # Zero-Overhead Game & Compute Mode
 game_mode_auto_detect = true
-timer_resolution_0_5ms = true
-unpark_cpu_cores = true
+timer_resolution_0_5ms = false
+unpark_cpu_cores = false
 suspend_shell_shaders_on_fullscreen = true
 
 # ------------------------------------------------------------------------------
